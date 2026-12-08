@@ -1,0 +1,267 @@
+import XCTest
+@testable import Atmorel
+
+final class LogicTests: XCTestCase {
+    func testDegreeMinutes() {
+        XCTAssertEqual(Geo.decimalDegrees(degrees: 35, minutes: 41.5)!, 35 + 41.5 / 60, accuracy: 0.000001)
+        XCTAssertEqual(Geo.decimalDegrees(degrees: -10, minutes: 30)!, -10.5, accuracy: 0.000001)
+        XCTAssertNil(Geo.decimalDegrees(degrees: .nan, minutes: 1))
+    }
+
+    func testHaversine() {
+        let meters = Geo.haversineMeters(lat1: 0, lon1: 0, lat2: 0, lon2: 1)
+        XCTAssertEqual(meters, 111_194.9, accuracy: 50)
+    }
+
+    func testStationKinds() {
+        XCTAssertEqual(Geo.stationKind(elements: "01000000"), .rainOnly)
+        XCTAssertEqual(Geo.stationKind(elements: "11111111"), .comprehensive)
+        XCTAssertEqual(Geo.stationKind(elements: "11112010"), .comprehensive)
+        XCTAssertEqual(Geo.stationKind(elements: "00000000"), .other)
+    }
+
+    func testNearestDoesNotMixKinds() {
+        let rain = Station(id: "1", name: "雨", kana: "", englishName: nil, latitude: 35.0, longitude: 139.0, elevationMeters: 1, kind: .rainOnly, elements: "01000000")
+        let full = Station(id: "2", name: "総合", kana: "", englishName: nil, latitude: 35.2, longitude: 139.2, elevationMeters: 2, kind: .comprehensive, elements: "11111111")
+        let nearestRain = Geo.nearest([rain, full], latitude: 35.0, longitude: 139.0, kind: .rainOnly, limit: 3)
+        XCTAssertEqual(nearestRain.map(\.id), ["1"])
+    }
+
+    func testMissingIsNotZero() {
+        XCTAssertEqual(Measure.temperature(nil, unit: .celsius), "—")
+        XCTAssertEqual(Measure.temperature(0, unit: .celsius), "0.0°")
+        XCTAssertEqual(Measure.millimeters(nil), "—")
+        XCTAssertEqual(Measure.millimeters(0), "0.0 mm")
+        XCTAssertEqual(Measure.temperature(0, unit: .fahrenheit), "32.0°")
+    }
+
+    func testUnknownWeatherCode() {
+        XCTAssertEqual(WeatherCode.symbol(code: 999, isDay: true), "questionmark")
+        XCTAssertEqual(WeatherCode.symbol(code: nil, isDay: true), "questionmark")
+        XCTAssertEqual(WeatherCode.label(code: 12345), String(localized: "不明"))
+    }
+
+    func testQualityFlags() {
+        let normal = JMAParser.pair([0.0, 0] as [Any])
+        XCTAssertEqual(normal.quality, .normal)
+        XCTAssertEqual(normal.value, 0)
+        let missing = JMAParser.pair([NSNull(), 5] as [Any])
+        XCTAssertEqual(missing.quality, .missing)
+        XCTAssertNil(missing.value)
+        let unverified = JMAParser.pair([1.5, 4] as [Any])
+        XCTAssertEqual(unverified.quality, .unverified)
+        XCTAssertEqual(unverified.value, 1.5)
+        XCTAssertEqual(JMAParser.pair(nil).quality, .missing)
+        let short: [Any] = [12.0]
+        XCTAssertEqual(JMAParser.pair(short).quality, .unverified)
+    }
+
+    func testObservationDoesNotJoinTenMinutesAway() {
+        let hour = Date(timeIntervalSince1970: 1_700_000_000)
+        let forecasts = [TimedValue(time: hour, value: 10), TimedValue(time: hour.addingTimeInterval(3600), value: 11)]
+        let onHour = ObservationReading.empty(at: hour)
+        var exact = onHour
+        exact.temperature = Qualified(value: 8, quality: .normal, flag: 0)
+        var later = ObservationReading.empty(at: hour.addingTimeInterval(600))
+        later.temperature = Qualified(value: 99, quality: .normal, flag: 0)
+        var unverified = ObservationReading.empty(at: hour.addingTimeInterval(3600))
+        unverified.temperature = Qualified(value: 99, quality: .unverified, flag: 4)
+        let pairs = Stats.pairObservations(forecasts: forecasts, readings: [exact, later, unverified], now: hour.addingTimeInterval(7200))
+        XCTAssertEqual(pairs[0].observed, 8)
+        XCTAssertNil(pairs[1].observed)
+        let future = Stats.pairObservations(forecasts: [TimedValue(time: hour.addingTimeInterval(10_000), value: 1)], readings: [exact], now: hour)
+        XCTAssertTrue(future.isEmpty)
+    }
+
+    func testErrorStats() {
+        let stats = Stats.errors([
+            PairSample(forecast: 10, observed: 9),
+            PairSample(forecast: 12, observed: 12),
+            PairSample(forecast: 14, observed: 16),
+            PairSample(forecast: 1, observed: nil)
+        ])
+        XCTAssertEqual(stats.pairedCount, 3)
+        XCTAssertEqual(stats.sampleCount, 4)
+        XCTAssertEqual(stats.mae!, 1, accuracy: 0.0001)
+        XCTAssertEqual(stats.bias!, -1.0 / 3.0, accuracy: 0.0001)
+        XCTAssertEqual(stats.missingRate!, 0.25, accuracy: 0.0001)
+        let empty = Stats.errors([])
+        XCTAssertNil(empty.mae)
+        XCTAssertNil(empty.bias)
+    }
+
+    func testMeanDeltaSkipsGaps() {
+        let reference = [
+            ComparisonPoint(time: Date(timeIntervalSince1970: 1), value: 10),
+            ComparisonPoint(time: Date(timeIntervalSince1970: 2), value: 10),
+            ComparisonPoint(time: Date(timeIntervalSince1970: 3), value: nil)
+        ]
+        let other = [
+            ComparisonPoint(time: Date(timeIntervalSince1970: 1), value: 12),
+            ComparisonPoint(time: Date(timeIntervalSince1970: 2), value: nil),
+            ComparisonPoint(time: Date(timeIntervalSince1970: 4), value: 99)
+        ]
+        let delta = Stats.meanDelta(reference: reference, other: other)
+        XCTAssertEqual(delta.count, 1)
+        XCTAssertEqual(delta.mean!, 2, accuracy: 0.0001)
+    }
+
+    func testAllPrefecturesResolve() {
+        XCTAssertEqual(RegionCatalog.japanesePrefectures.count, 47)
+        for name in RegionCatalog.japanesePrefectures {
+            let resolution = RegionCatalog.resolve(administrativeArea: name, locality: "", subLocality: "", countryCode: "JP")
+            switch name {
+            case "北海道":
+                if case .choose(let offices) = resolution { XCTAssertEqual(offices.count, 8) } else { XCTFail(name) }
+            case "鹿児島県":
+                if case .choose(let offices) = resolution { XCTAssertEqual(offices.count, 2) } else { XCTFail(name) }
+            case "沖縄県":
+                if case .choose(let offices) = resolution { XCTAssertEqual(offices.count, 4) } else { XCTFail(name) }
+            default:
+                if case .unique = resolution {} else { XCTFail(name) }
+            }
+        }
+        if case .unique(let tokyo) = RegionCatalog.resolve(administrativeArea: "Tokyo", locality: "", subLocality: "", countryCode: "JP") {
+            XCTAssertEqual(tokyo.code, "130000")
+        } else {
+            XCTFail("Tokyo")
+        }
+        if case .unique(let sapporo) = RegionCatalog.resolve(administrativeArea: "北海道", locality: "札幌市", subLocality: "", countryCode: "JP") {
+            XCTAssertEqual(sapporo.code, "016000")
+        } else { XCTFail("Sapporo") }
+        if case .unique(let amami) = RegionCatalog.resolve(administrativeArea: "鹿児島県", locality: "奄美市", subLocality: "", countryCode: "JP") {
+            XCTAssertEqual(amami.code, "460040")
+        } else { XCTFail("Amami") }
+        if case .unique(let naha) = RegionCatalog.resolve(administrativeArea: "沖縄県", locality: "那覇市", subLocality: "", countryCode: "JP") {
+            XCTAssertEqual(naha.code, "471000")
+        } else { XCTFail("Naha") }
+        if case .unique(let ishigaki) = RegionCatalog.resolve(administrativeArea: "沖縄県", locality: "石垣市", subLocality: "", countryCode: "JP") {
+            XCTAssertEqual(ishigaki.code, "474000")
+        } else { XCTFail("Ishigaki") }
+        XCTAssertEqual(RegionCatalog.resolve(administrativeArea: "Île-de-France", locality: "Paris", subLocality: "", countryCode: "FR"), .outsideJapan)
+    }
+
+    func testJSTBoundary() throws {
+        let evening = try XCTUnwrap(JMATime.parseISO("2026-12-07T14:30:00Z"))
+        XCTAssertEqual(JMATime.fileStamp(evening), "20261207233000")
+        XCTAssertEqual(JMATime.blockIDs(from: evening, through: evening), ["20261207_21"])
+        let midnight = try XCTUnwrap(JMATime.parseISO("2026-12-08T00:10:00+09:00"))
+        XCTAssertEqual(JMATime.fileStamp(midnight), "20261208001000")
+        XCTAssertEqual(JMATime.blockIDs(from: midnight, through: midnight), ["20261208_00"])
+    }
+
+    func testOverviewKeepsParagraphs() throws {
+        let json = """
+        {"publishingOffice":"テスト気象台","reportDatetime":"2026-01-01T05:00:00+09:00","targetArea":"テスト区域","headlineText":"","text":"これはテスト専用の架空の概況です。\\n\\n実際の気象情報ではありません。"}
+        """.data(using: .utf8)!
+        let article = try XCTUnwrap(JMAParser.overview(json, officeCode: "000000", fetchedAt: Date()))
+        XCTAssertTrue(article.text.contains("\n\n"))
+        XCTAssertNil(article.headline)
+        XCTAssertEqual(article.publishingOffice, "テスト気象台")
+        XCTAssertNotNil(article.issuedAt)
+    }
+
+    func testForecastNullsAndShortArrays() throws {
+        let json = """
+        {"utc_offset_seconds":32400,"timezone":"Asia/Tokyo","current_units":{"temperature_2m":"°C"},
+         "current":{"time":"2026-12-08T20:00","temperature_2m":0,"weather_code":999},
+         "hourly":{"time":["2026-12-08T20:00","2026-12-08T21:00"],"temperature_2m":[1.0,null],"precipitation":[null]},
+         "daily":{"time":["2026-12-08"],"temperature_2m_max":[5]}}
+        """.data(using: .utf8)!
+        let bundle = try XCTUnwrap(OpenMeteo.parseForecast(json, fetchedAt: Date(), modelID: "jma_seamless"))
+        XCTAssertEqual(bundle.temperature, 0)
+        XCTAssertEqual(bundle.hourly.count, 2)
+        XCTAssertEqual(bundle.hourly[1].temperature, nil)
+        XCTAssertNil(bundle.hourly[0].precipitation)
+        XCTAssertTrue(bundle.notes.contains("array-length"))
+        XCTAssertEqual(bundle.daily.count, 1)
+    }
+
+    func testWrongTemperatureUnitIsDropped() throws {
+        let json = """
+        {"utc_offset_seconds":0,"timezone":"UTC","current_units":{"temperature_2m":"°F"},
+         "current":{"temperature_2m":50},"hourly":{"time":[]},"daily":{"time":[]}}
+        """.data(using: .utf8)!
+        let bundle = try XCTUnwrap(OpenMeteo.parseForecast(json, fetchedAt: Date(), modelID: nil))
+        XCTAssertNil(bundle.temperature)
+        XCTAssertTrue(bundle.notes.contains("temperature-unit"))
+    }
+
+    func testWarningsDoNotInventAllClear() throws {
+        let json = """
+        {"publishingOffice":"気象庁","reportDatetime":"2026-05-28T10:16:00+09:00","headlineText":"注意してください。",
+         "areaTypes":[{"areas":[
+            {"code":"130010","warnings":[{"status":"発表警報・注意報はなし"}]},
+            {"code":"130020","warnings":[{"code":"15","status":"継続"}]},
+            {"code":"130040","warnings":[{"code":"20","status":"解除"}]}
+         ]}]}
+        """.data(using: .utf8)!
+        let bulletin = try XCTUnwrap(JMAParser.warnings(json, names: ["130020": "伊豆諸島北部"]))
+        XCTAssertTrue(bulletin.parsed)
+        XCTAssertEqual(bulletin.officialNoneCount, 1)
+        XCTAssertEqual(bulletin.lines.filter(\.isActive).count, 1)
+        XCTAssertEqual(bulletin.lines.filter(\.isLifted).count, 1)
+        XCTAssertEqual(bulletin.lines.first?.name, "強風注意報")
+        XCTAssertFalse(UserMessage.describe(HTTPFailure.status(404)).contains("警報なし"))
+        XCTAssertNil(JMAParser.warnings(Data("[]".utf8), names: [:]))
+    }
+
+    func testCoordinateRoundingAndPreviousSeries() throws {
+        XCTAssertEqual(Geo.roundedCoordinate(35.681236), "35.681")
+        let url = try XCTUnwrap(OpenMeteo.forecastURL(latitude: 35.681236, longitude: 139.76789, model: "jma_seamless", days: 15))
+        XCTAssertTrue(url.absoluteString.contains("latitude=35.681"))
+        XCTAssertTrue(url.absoluteString.contains("longitude=139.768"))
+        XCTAssertFalse(url.absoluteString.contains("35.681236"))
+        let previous = """
+        {"utc_offset_seconds":32400,"hourly":{"time":["2026-12-08T12:00"],"temperature_2m":[20],"temperature_2m_previous_day1":[18.5]}}
+        """.data(using: .utf8)!
+        let values = try XCTUnwrap(OpenMeteo.parsePrevious(previous))
+        XCTAssertEqual(values.first?.value, 18.5)
+        XCTAssertNil(OpenMeteo.parsePrevious(Data(#"{"hourly":{"time":["2026-12-08T12:00"],"temperature_2m":[20]}}"#.utf8)))
+    }
+
+    func testBrokenCacheIndex() {
+        XCTAssertNil(CacheIndex.decode(Data("not-json".utf8)))
+        let index = CacheIndex(items: [CacheRecord(key: "abc", bytes: 3, savedAt: Date(timeIntervalSince1970: 10), expiresAt: Date(timeIntervalSince1970: 20))])
+        let data = try? JSONEncoder().encode(index)
+        XCTAssertEqual(CacheIndex.decode(data ?? Data())?.items.first?.key, "abc")
+    }
+
+    func testChartGaps() {
+        let segments = ChartSeries.segments(
+            times: [Date(timeIntervalSince1970: 1), Date(timeIntervalSince1970: 2), Date(timeIntervalSince1970: 3)],
+            values: [1, nil, 3]
+        )
+        XCTAssertEqual(segments.count, 2)
+        XCTAssertEqual(segments[0].points.count, 1)
+        XCTAssertEqual(segments[1].points.count, 1)
+    }
+
+    func testRetryStopsOnClientError() async throws {
+        let transport = ScriptTransport(codes: [400])
+        let client = HTTPClient(transport: transport, cache: MemoryCache())
+        let url = try XCTUnwrap(URL(string: "https://example.com/item"))
+        do {
+            _ = try await client.get(url: url, ttl: 60, policy: .reload)
+            XCTFail("expected status")
+        } catch let error as HTTPFailure {
+            XCTAssertEqual(error, .status(400))
+        }
+        let calls = await transport.calls
+        XCTAssertEqual(calls, 1)
+    }
+}
+
+actor ScriptTransport: HTTPTransport {
+    var codes: [Int]
+    private(set) var calls = 0
+
+    init(codes: [Int]) { self.codes = codes }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        calls += 1
+        let code = codes.isEmpty ? 500 : codes.removeFirst()
+        let response = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: nil)!
+        return (Data("{}".utf8), response)
+    }
+}
