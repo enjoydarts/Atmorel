@@ -160,6 +160,57 @@ struct ObservationReading: Identifiable, Equatable, Sendable {
     }
 }
 
+struct ObservationSpan: Equatable, Sendable {
+    var high: Double?
+    var low: Double?
+    var tenMinutePrecipitation: Double?
+    var temperatureCount: Int
+    var precipitationCount: Int
+}
+
+enum ObservationMath {
+    /// Sums 10-minute precipitation only. Hourly totals overlap, so they are not added.
+    static func span(_ readings: [ObservationReading]) -> ObservationSpan {
+        let temperatures = readings.compactMap { normal($0.temperature) }
+        let rain = readings.compactMap { normal($0.precipitation10m) }
+        return ObservationSpan(
+            high: temperatures.max(),
+            low: temperatures.min(),
+            tenMinutePrecipitation: rain.isEmpty ? nil : rain.reduce(0, +),
+            temperatureCount: temperatures.count,
+            precipitationCount: rain.count
+        )
+    }
+
+    private static func normal(_ qualified: Qualified<Double>) -> Double? {
+        guard qualified.quality == .normal, let value = qualified.value, value.isFinite else { return nil }
+        return value
+    }
+}
+
+enum StationElements {
+    /// Digit positions other than 0, 1, and 2 are not claimed. They are not a published contract.
+    static func flag(_ elements: String, index: Int) -> Bool {
+        let chars = Array(elements)
+        return index < chars.count && chars[index] != "0"
+    }
+
+    static func caption(_ elements: String) -> String {
+        let names = [
+            (0, String(localized: "気温")),
+            (1, String(localized: "降水")),
+            (2, String(localized: "風"))
+        ].filter { flag(elements, index: $0.0) }.map(\.1)
+        let known = names.isEmpty
+            ? String(localized: "気温・降水・風の桁は立っていません")
+            : names.joined(separator: "・")
+        if Array(elements).dropFirst(3).contains(where: { $0 != "0" }) {
+            return known + String(localized: "。ほかの桁も立っていますが、意味は未確認です")
+        }
+        return known
+    }
+}
+
 struct HourPoint: Identifiable, Equatable, Codable, Sendable {
     var time: Date
     var temperature: Double?
@@ -555,6 +606,19 @@ enum Geo {
         stations
             .filter { $0.kind == kind && $0.latitude.isFinite && $0.longitude.isFinite }
             .map { StationCandidate(station: $0, meters: haversineMeters(lat1: latitude, lon1: longitude, lat2: $0.latitude, lon2: $0.longitude)) }
+            .sorted { lhs, rhs in
+                if lhs.meters == rhs.meters { return lhs.station.id < rhs.station.id }
+                return lhs.meters < rhs.meters
+            }
+            .prefix(limit)
+            .map { $0 }
+    }
+
+    static func within(_ stations: [Station], latitude: Double, longitude: Double, kind: StationKind, limit: Int, meters maxMeters: Double) -> [StationCandidate] {
+        stations
+            .filter { $0.kind == kind && $0.latitude.isFinite && $0.longitude.isFinite }
+            .map { StationCandidate(station: $0, meters: haversineMeters(lat1: latitude, lon1: longitude, lat2: $0.latitude, lon2: $0.longitude)) }
+            .filter { $0.meters <= maxMeters }
             .sorted { lhs, rhs in
                 if lhs.meters == rhs.meters { return lhs.station.id < rhs.station.id }
                 return lhs.meters < rhs.meters

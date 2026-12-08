@@ -1,16 +1,32 @@
+import Charts
 import MapKit
 import SwiftUI
 
 enum ObservationRange: Int, CaseIterable, Identifiable {
     case day = 24
+    case twoDays = 48
     case threeDays = 72
     case week = 168
     var id: Int { rawValue }
     var title: String {
         switch self {
         case .day: return String(localized: "24時間")
+        case .twoDays: return String(localized: "48時間")
         case .threeDays: return String(localized: "72時間")
         case .week: return String(localized: "7日")
+        }
+    }
+}
+
+enum ObservationMapMode: String, CaseIterable, Identifiable {
+    case temperature, precipitation, wind, snow
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .temperature: return String(localized: "気温")
+        case .precipitation: return String(localized: "降水")
+        case .wind: return String(localized: "風")
+        case .snow: return String(localized: "積雪")
         }
     }
 }
@@ -41,6 +57,8 @@ final class ObservationModel {
     var selectedID: String?
     var element: ObservationElement = .temperature
     var range: ObservationRange = .day
+    var mapMode: ObservationMapMode = .temperature
+    var nearbyTemperatures: LoadPhase<[ComparisonSeries]> = .idle
     var message: String?
 
     func load(place: Place?, services: AppServices, preferences: Preferences, reload: Bool) async {
@@ -87,6 +105,31 @@ final class ObservationModel {
             if !text.isEmpty { series = .failed(text, stale: series.value) }
         }
     }
+
+    func loadNearbyTemperatures(stations: [StationCandidate], services: AppServices, policy: NetworkPolicy) async {
+        let ids = stations.prefix(3).map(\.id)
+        guard !ids.isEmpty else { return }
+        nearbyTemperatures = .loading
+        var series: [ComparisonSeries] = []
+        for id in ids {
+            guard !Task.isCancelled else { return }
+            guard let points = try? await services.observations.series(stationID: id, hours: 24, policy: policy) else { continue }
+            let mapped = points.map { reading in
+                let temperature = reading.temperature
+                let value = temperature.quality == .normal ? temperature.value : nil
+                return ComparisonPoint(time: reading.time, value: value)
+            }
+            if mapped.contains(where: { $0.value != nil }) {
+                series.append(ComparisonSeries(id: id, points: mapped))
+            }
+        }
+        guard !Task.isCancelled else { return }
+        if series.isEmpty {
+            nearbyTemperatures = .failed(String(localized: "24時間の正常な気温がありません。"), stale: nil)
+        } else {
+            nearbyTemperatures = .loaded(series, fetchedAt: Date(), stale: false)
+        }
+    }
 }
 
 struct ObservationScreen: View {
@@ -109,15 +152,20 @@ struct ObservationScreen: View {
                     Card { EmptyState(title: "観測", message: message, symbol: "gauge.with.dots.needle.67percent") }
                 }
                 if let place = places.selected, let stations = model.stations.value {
-                    let comprehensive = Geo.nearest(stations, latitude: place.latitude, longitude: place.longitude, kind: .comprehensive, limit: 3)
-                    let rain = Geo.nearest(stations, latitude: place.latitude, longitude: place.longitude, kind: .rainOnly, limit: 3)
+                    let comprehensive = Geo.within(stations, latitude: place.latitude, longitude: place.longitude, kind: .comprehensive, limit: 8, meters: 80_000)
+                    let rain = Geo.within(stations, latitude: place.latitude, longitude: place.longitude, kind: .rainOnly, limit: 6, meters: 80_000)
+                    let saved = favorites(stations, place: place)
                     map(place: place, stations: comprehensive + rain)
+                    if !saved.isEmpty {
+                        stationGroup(title: "お気に入り", candidates: saved, place: place)
+                    }
                     stationGroup(title: "総合観測", candidates: comprehensive, place: place)
                     stationGroup(title: "雨量観測", candidates: rain, place: place)
                     if let reading = selectedReading {
                         metrics(reading, place: place)
                     }
                     chart
+                    nearbyTemperatures(comprehensive)
                 } else if case .loading = model.stations {
                     ProgressView("観測所を探しています").frame(maxWidth: .infinity, minHeight: 80)
                 }
@@ -146,19 +194,86 @@ struct ObservationScreen: View {
     private var selectedID: String? { model.selectedID }
 
     private func map(place: Place, stations: [StationCandidate]) -> some View {
-        Map(position: $camera) {
-            Marker(place.name, coordinate: CLLocationCoordinate2D(latitude: place.latitude, longitude: place.longitude))
-                .tint(Palette.solar)
-            ForEach(stations) { candidate in
-                Marker(candidate.station.name, coordinate: CLLocationCoordinate2D(latitude: candidate.station.latitude, longitude: candidate.station.longitude))
-                    .tint(candidate.id == model.selectedID ? Palette.accent : Palette.navy)
+        VStack(alignment: .leading, spacing: 10) {
+            Picker("地図", selection: $model.mapMode) {
+                ForEach(ObservationMapMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
             }
+            .pickerStyle(.segmented)
+            Map(position: $camera) {
+                Marker(place.name, coordinate: CLLocationCoordinate2D(latitude: place.latitude, longitude: place.longitude))
+                    .tint(Palette.solar)
+                ForEach(stations) { candidate in
+                    Annotation(candidate.station.name, coordinate: CLLocationCoordinate2D(latitude: candidate.station.latitude, longitude: candidate.station.longitude)) {
+                        Button {
+                            model.selectedID = candidate.id
+                        } label: {
+                            markerLabel(candidate)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .mapStyle(.standard(elevation: .flat))
+            .frame(height: 280)
+            .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .accessibilityLabel(String(localized: "周辺の観測所"))
+            .onAppear { frame(place, stations) }
+            Text("色は同じ時刻の実測です。値が無い地点は灰色のままです。80 km 以内です。")
+                .font(.caption)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
-        .mapStyle(.standard(elevation: .flat))
-        .frame(height: 280)
-        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
-        .accessibilityLabel(String(localized: "周辺の観測所"))
-        .onAppear { frame(place, stations) }
+    }
+
+    private func markerLabel(_ candidate: StationCandidate) -> some View {
+        let reading = model.readings[candidate.id]
+        let selected = candidate.id == model.selectedID
+        return Text(verbatim: markerText(reading))
+            .font(.caption2.weight(.semibold).monospacedDigit())
+            .foregroundStyle(scheme == .dark ? Palette.navy : Color.white)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(markerColor(reading), in: Capsule())
+            .overlay {
+                if selected {
+                    Capsule().strokeBorder(Palette.solar, lineWidth: 2)
+                }
+            }
+            .accessibilityLabel(Text(verbatim: "\(candidate.station.name) \(markerText(reading))"))
+    }
+
+    private func markerText(_ reading: ObservationReading?) -> String {
+        guard let reading else { return Measure.missing }
+        let qualified = mapValue(reading)
+        guard qualified.quality == .normal else { return Measure.missing }
+        return Measure.number(qualified.value, digits: 1)
+    }
+
+    private func markerColor(_ reading: ObservationReading?) -> Color {
+        guard let reading else { return Palette.secondary }
+        let qualified = mapValue(reading)
+        guard qualified.quality == .normal, let value = qualified.value, value.isFinite else { return Palette.secondary }
+        switch model.mapMode {
+        case .temperature:
+            return TemperatureInk.color(value, scheme: scheme)
+        case .precipitation, .wind:
+            let scale = model.mapMode == .precipitation ? 5.0 : 15.0
+            let weight = min(max(value / scale, 0), 1)
+            return RainInk.color(probability: weight * 100, scheme: scheme)
+        case .snow:
+            return TemperatureInk.color(value > 0 ? -6 : 6, scheme: scheme)
+        }
+    }
+
+    private func mapValue(_ reading: ObservationReading) -> Qualified<Double> {
+        switch model.mapMode {
+        case .temperature: return reading.temperature
+        case .precipitation: return reading.precipitation1h
+        case .wind: return reading.windSpeed
+        case .snow: return reading.snow
+        }
     }
 
     private func frame(_ place: Place, _ stations: [StationCandidate]) {
@@ -183,26 +298,39 @@ struct ObservationScreen: View {
                     Text("候補がありません").foregroundStyle(Palette.secondary)
                 }
                 ForEach(candidates) { candidate in
-                    Button {
-                        model.selectedID = candidate.id
-                    } label: {
-                        HStack {
+                    HStack(alignment: .center, spacing: 8) {
+                        Button {
+                            model.selectedID = candidate.id
+                        } label: {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(verbatim: candidate.station.name).font(.body.weight(.semibold))
                                 Text(verbatim: "\(Measure.distance(candidate.meters)) · \(elevation(candidate.station, place: place))")
                                     .font(.caption)
                                     .foregroundStyle(Palette.secondary)
+                                Text(verbatim: liveLine(model.readings[candidate.id]))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(Palette.text)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text(verbatim: StationElements.caption(candidate.station.elements))
+                                    .font(.caption2)
+                                    .foregroundStyle(Palette.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                            Spacer()
-                            if model.selectedID == candidate.id {
-                                Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.accent)
-                            }
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .foregroundStyle(Palette.text)
                         }
-                        .frame(minHeight: 44)
-                        .foregroundStyle(Palette.text)
+                        .buttonStyle(PressStyle())
+                        .accessibilityAddTraits(model.selectedID == candidate.id ? .isSelected : [])
+                        Button {
+                            preferences.toggleStation(candidate.id)
+                        } label: {
+                            Image(systemName: preferences.favoriteStations.contains(candidate.id) ? "star.fill" : "star")
+                                .foregroundStyle(Palette.accent)
+                                .frame(width: 44, height: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text(preferences.favoriteStations.contains(candidate.id) ? "お気に入りから外す" : "お気に入りに入れる"))
                     }
-                    .buttonStyle(PressStyle())
-                    .accessibilityAddTraits(model.selectedID == candidate.id ? .isSelected : [])
                 }
             }
         }
@@ -303,8 +431,9 @@ struct ObservationScreen: View {
                             .foregroundStyle(Palette.secondary)
                     } else {
                         LineChartCard(title: model.element.title, unit: unit, segments: segments, color: Palette.chart1, zone: JMATime.zone)
+                        spanLine(ObservationMath.span(points))
                     }
-                    Text("品質未確認の値は線でつなぎません。")
+                    Text("品質未確認の値は線でつなぎません。積算は10分降水量の正常値だけです。1時間降水量は時間が重なるので足しません。30日分の10分値は、点ファイルが多いので取りにいきません。")
                         .font(.caption)
                         .foregroundStyle(Palette.secondary)
                 } else if case .loading = model.series {
@@ -341,6 +470,106 @@ struct ObservationScreen: View {
         case .snow: qualified = reading.snow
         }
         return qualified.quality == .normal ? qualified.value : nil
+    }
+
+    private func favorites(_ stations: [Station], place: Place) -> [StationCandidate] {
+        preferences.favoriteStations.compactMap { id in
+            guard let station = stations.first(where: { $0.id == id }) else { return nil }
+            let meters = Geo.haversineMeters(lat1: place.latitude, lon1: place.longitude, lat2: station.latitude, lon2: station.longitude)
+            return StationCandidate(station: station, meters: meters)
+        }
+    }
+
+    private func liveLine(_ reading: ObservationReading?) -> String {
+        guard let reading else { return String(localized: "この時刻の実況なし") }
+        func part(_ title: String, _ qualified: Qualified<Double>, _ suffix: String) -> String {
+            guard qualified.quality == .normal else { return "\(title) —" }
+            return "\(title) \(Measure.number(qualified.value, digits: 1))\(suffix)"
+        }
+        return [
+            part(String(localized: "気温"), reading.temperature, "℃"),
+            part(String(localized: "湿度"), reading.humidity, "%"),
+            part(String(localized: "風"), reading.windSpeed, "m/s"),
+            part(String(localized: "降水"), reading.precipitation1h, "mm"),
+            part(String(localized: "積雪"), reading.snow, "cm")
+        ].joined(separator: "  ")
+    }
+
+    private func spanLine(_ span: ObservationSpan) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let high = span.high, let low = span.low {
+                Text(verbatim: "この期間の最高 \(Measure.number(high, digits: 1))℃、最低 \(Measure.number(low, digits: 1))℃（正常値 \(span.temperatureCount) 件）")
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.text)
+            }
+            if let sum = span.tenMinutePrecipitation {
+                Text(verbatim: "10分降水量の積算 \(Measure.number(sum, digits: 1)) mm（\(span.precipitationCount) 件）")
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.text)
+            }
+        }
+    }
+
+    private func nearbyTemperatures(_ stations: [StationCandidate]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("近くの気温")
+                .font(.title3.weight(.medium))
+            Text("選んだときだけ、近い総合観測所を3つまで、直近24時間の気温で重ねます。")
+                .font(.subheadline)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("24時間を重ねる") {
+                let policy = services.paths.policy(reload: true, wifiOnly: preferences.wifiOnly)
+                Task { await model.loadNearbyTemperatures(stations: stations, services: services, policy: policy) }
+            }
+            .buttonStyle(.bordered)
+            .tint(Palette.accent)
+            .frame(minHeight: 44)
+            switch model.nearbyTemperatures {
+            case .idle:
+                EmptyView()
+            case .loading:
+                ProgressView("観測を重ねています")
+            case .failed(let message, _):
+                Text(message).font(.subheadline)
+            case .loaded(let series, _, _):
+                nearbyChart(series, stations: stations)
+            }
+        }
+    }
+
+    private func nearbyChart(_ series: [ComparisonSeries], stations: [StationCandidate]) -> some View {
+        let colors = [Palette.chart1, Palette.chart2, Palette.accent]
+        return VStack(alignment: .leading, spacing: 8) {
+            Chart {
+                ForEach(Array(series.enumerated()), id: \.element.id) { index, item in
+                    ForEach(item.points) { point in
+                        if let value = point.value {
+                            LineMark(
+                                x: .value("時刻", point.time),
+                                y: .value("°C", value),
+                                series: .value("観測所", item.id)
+                            )
+                            .foregroundStyle(colors[index % colors.count])
+                        }
+                    }
+                }
+            }
+            .frame(height: 180)
+            .accessibilityLabel(String(localized: "近くの気温"))
+            ForEach(Array(series.enumerated()), id: \.element.id) { index, item in
+                HStack(spacing: 8) {
+                    RoundedRectangle(cornerRadius: 1)
+                        .fill(colors[index % colors.count])
+                        .frame(width: 22, height: 3)
+                    Text(verbatim: stations.first { $0.id == item.id }?.station.name ?? item.id)
+                        .font(.caption)
+                }
+            }
+            Text("欠測の時刻は線にしません。")
+                .font(.caption)
+                .foregroundStyle(Palette.secondary)
+        }
     }
 
     private func reload(_ force: Bool) async {

@@ -16,6 +16,7 @@ final class Preferences {
     var bikeMode: Bool { didSet { save("bike", bikeMode) } }
     var wifiOnly: Bool { didSet { save("wifi", wifiOnly) } }
     var saveSnapshots: Bool { didSet { save("snapshots", saveSnapshots) } }
+    var favoriteStations: [String] { didSet { UserDefaults.standard.set(favoriteStations, forKey: "stations.favorites") } }
     var locationMode: LocationMode { didSet { save("location.mode", locationMode.rawValue) } }
 
     init() {
@@ -27,6 +28,7 @@ final class Preferences {
         bikeMode = defaults.bool(forKey: "bike")
         wifiOnly = defaults.bool(forKey: "wifi")
         saveSnapshots = defaults.bool(forKey: "snapshots")
+        favoriteStations = defaults.stringArray(forKey: "stations.favorites") ?? []
         if ProcessInfo.processInfo.arguments.contains("-uitest") {
             locationMode = .manual
         } else {
@@ -48,6 +50,14 @@ final class Preferences {
         case .system: return nil
         case .light: return .light
         case .dark: return .dark
+        }
+    }
+
+    func toggleStation(_ id: String) {
+        if let index = favoriteStations.firstIndex(of: id) {
+            favoriteStations.remove(at: index)
+        } else {
+            favoriteStations.append(id)
         }
     }
 

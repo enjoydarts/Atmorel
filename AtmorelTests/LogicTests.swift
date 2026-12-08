@@ -20,6 +20,31 @@ final class LogicTests: XCTestCase {
         XCTAssertEqual(Geo.stationKind(elements: "00000000"), .other)
     }
 
+    func testObservationSpanSumsTenMinuteRainOnly() {
+        var warm = ObservationReading.empty(at: Date(timeIntervalSince1970: 1))
+        warm.temperature = Qualified(value: 10, quality: .normal, flag: 0)
+        warm.precipitation10m = Qualified(value: 0.5, quality: .normal, flag: 0)
+        warm.precipitation1h = Qualified(value: 20, quality: .normal, flag: 0)
+        var cold = ObservationReading.empty(at: Date(timeIntervalSince1970: 2))
+        cold.temperature = Qualified(value: 4, quality: .normal, flag: 0)
+        cold.precipitation10m = Qualified(value: 1, quality: .normal, flag: 0)
+        var skipped = ObservationReading.empty(at: Date(timeIntervalSince1970: 3))
+        skipped.temperature = Qualified(value: 99, quality: .unverified, flag: 4)
+        skipped.precipitation10m = Qualified(value: nil, quality: .missing, flag: 5)
+        let span = ObservationMath.span([warm, cold, skipped])
+        XCTAssertEqual(span.high, 10)
+        XCTAssertEqual(span.low, 4)
+        XCTAssertEqual(span.tenMinutePrecipitation, 1.5)
+        XCTAssertEqual(span.temperatureCount, 2)
+        XCTAssertEqual(span.precipitationCount, 2)
+        XCTAssertEqual(StationElements.caption("01000000"), "降水")
+        XCTAssertTrue(StationElements.caption("11110000").contains("意味は未確認"))
+        let far = Station(id: "far", name: "遠い", kana: "", englishName: nil, latitude: 34.0, longitude: 139.0, elevationMeters: 1, kind: .comprehensive, elements: "11100000")
+        let near = Station(id: "near", name: "近い", kana: "", englishName: nil, latitude: 35.01, longitude: 139.01, elevationMeters: 1, kind: .comprehensive, elements: "11100000")
+        let nearby = Geo.within([far, near], latitude: 35.0, longitude: 139.0, kind: .comprehensive, limit: 8, meters: 80_000)
+        XCTAssertEqual(nearby.map(\.id), ["near"])
+    }
+
     func testNearestDoesNotMixKinds() {
         let rain = Station(id: "1", name: "雨", kana: "", englishName: nil, latitude: 35.0, longitude: 139.0, elevationMeters: 1, kind: .rainOnly, elements: "01000000")
         let full = Station(id: "2", name: "総合", kana: "", englishName: nil, latitude: 35.2, longitude: 139.2, elevationMeters: 2, kind: .comprehensive, elements: "11111111")
