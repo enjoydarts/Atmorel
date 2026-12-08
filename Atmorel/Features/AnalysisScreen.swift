@@ -22,9 +22,14 @@ final class AnalysisModel {
     var window: ComparisonWindow = .day
     var hiddenModels: Set<String> = []
     var evolutionDay = 1
+    var placeDay = 0
+    var placeMoment: PlaceMoment = .now
+    var wantsPlaces = false
     var comparison: LoadPhase<ComparisonBundle> = .idle
     var evolution: LoadPhase<[EvolutionBundle]> = .idle
     var accuracy: LoadPhase<VerificationReport> = .idle
+    var placeRows: LoadPhase<[PlaceSnapshot]> = .idle
+    var placeGaps: [String] = []
 
     func load(place: Place?, services: AppServices, preferences: Preferences, reload: Bool) async {
         guard let place else { return }
@@ -78,6 +83,37 @@ final class AnalysisModel {
             accuracy = .failed(message.isEmpty ? String(localized: "同じ時刻で結べた実測がありません。数値は出していません。") : message, stale: nil)
         }
     }
+
+    func comparePlaces(selected: Place?, favorites: [Place], services: AppServices, preferences: Preferences) async {
+        guard let selected else { return }
+        var targets = [selected]
+        for place in favorites where place.id != selected.id {
+            targets.append(place)
+            if targets.count == 4 { break }
+        }
+        let previous = placeRows.value
+        if previous == nil { placeRows = .loading }
+        let policy = services.paths.policy(reload: false, wifiOnly: preferences.wifiOnly)
+        var rows: [PlaceSnapshot] = []
+        var gaps: [String] = []
+        for place in targets {
+            guard !Task.isCancelled else { return }
+            do {
+                let remote = try await services.forecasts.load(place: place, model: preferences.forecastModel(for: place), policy: policy)
+                let air = placeMoment == .now ? try? await services.air.load(place: place, policy: policy).value : nil
+                rows.append(PlaceContrast.snapshot(place: place, bundle: remote.value, air: air, dayOffset: placeDay, moment: placeMoment))
+            } catch {
+                gaps.append(place.name)
+            }
+        }
+        guard !Task.isCancelled else { return }
+        placeGaps = gaps
+        if rows.isEmpty {
+            placeRows = .failed(String(localized: "地点の予報を取れませんでした。"), stale: previous)
+        } else {
+            placeRows = .loaded(rows, fetchedAt: Date(), stale: false)
+        }
+    }
 }
 
 struct AnalysisScreen: View {
@@ -96,6 +132,7 @@ struct AnalysisScreen: View {
                 comparison
                 evolution
                 accuracy
+                placeComparison
             }
             .padding(.horizontal, 22)
             .padding(.vertical, 16)
@@ -106,6 +143,8 @@ struct AnalysisScreen: View {
         .task(id: taskKey) {
             await model.load(place: places.selected, services: services, preferences: preferences, reload: false)
         }
+        .onChange(of: model.placeDay) { _, _ in Task { await reloadPlaces(start: false) } }
+        .onChange(of: model.placeMoment) { _, _ in Task { await reloadPlaces(start: false) } }
     }
 
     private var taskKey: String {
@@ -327,6 +366,80 @@ struct AnalysisScreen: View {
         }
     }
 
+    private var placeComparison: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("地点を比べる")
+                .font(.title3.weight(.medium))
+            Text("いまの地点と、お気に入りを3つまで並べます。旅行や移動の前に、同じ日付の予報を見ます。")
+                .font(.subheadline)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Picker("日付", selection: $model.placeDay) {
+                Text("今日").tag(0)
+                Text("明日").tag(1)
+                Text("あさって").tag(2)
+            }
+            .pickerStyle(.segmented)
+            Picker("時間", selection: $model.placeMoment) {
+                ForEach(PlaceMoment.allCases) { moment in
+                    Text(moment.title).tag(moment)
+                }
+            }
+            .pickerStyle(.segmented)
+            Button("地点を並べる") { Task { await reloadPlaces(start: true) } }
+                .buttonStyle(.bordered)
+                .tint(Palette.accent)
+                .frame(minHeight: 44)
+            if let rows = model.placeRows.value {
+                if let sentence = PlaceContrast.sentence(rows, moment: model.placeMoment) {
+                    Text(sentence)
+                        .font(.body)
+                        .foregroundStyle(Palette.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ForEach(rows) { row in
+                    placeCard(row)
+                }
+                if !model.placeGaps.isEmpty {
+                    Text(verbatim: "取れなかった地点: \(model.placeGaps.joined(separator: "、"))")
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                }
+                Text("予報値です。AQI は、いまを選んだときの推計だけです。降水確率が空なら — のままにします。")
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if case .loading = model.placeRows {
+                ProgressView("地点の予報を揃えています")
+            }
+            if let message = model.placeRows.failure {
+                Text(message).font(.subheadline)
+            }
+        }
+    }
+
+    private func placeCard(_ row: PlaceSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: row.name).font(.headline)
+            Text(verbatim: "\(row.modelID.map(ForecastModelName.short) ?? "Open-Meteo") · \(Clock.dateTime(row.valid, zone: row.zone))")
+                .font(.caption)
+                .foregroundStyle(Palette.secondary)
+            Text(verbatim: "\(Measure.temperature(row.temperature, unit: preferences.temperature))  体感 \(Measure.temperature(row.apparent, unit: preferences.temperature))")
+            Text(verbatim: "最高 \(Measure.temperature(row.maximum, unit: preferences.temperature))  最低 \(Measure.temperature(row.minimum, unit: preferences.temperature))")
+            Text(verbatim: "降水確率 \(Measure.percent(row.probability))  この時間 \(Measure.millimeters(row.precipitation))  この日 \(Measure.millimeters(row.dayPrecipitation))")
+            Text(verbatim: "風 \(Measure.wind(row.wind, unit: preferences.wind))  瞬間 \(Measure.wind(row.gust, unit: preferences.wind))")
+            Text(verbatim: "積雪深 \(Measure.metersDepth(row.snowDepth))")
+            if model.placeMoment == .now {
+                Text(verbatim: "AQI \(Measure.number(row.aqi, digits: 0))")
+            }
+            Text(verbatim: "日の出 \(Clock.clock(row.sunrise, zone: row.zone))  日の入り \(Clock.clock(row.sunset, zone: row.zone))")
+        }
+        .font(.subheadline.monospacedDigit())
+        .foregroundStyle(Palette.text)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 6)
+    }
+
     private func modelDeltas(_ bundle: ComparisonBundle) -> String? {
         guard let reference = bundle.series.first(where: { $0.id == "jma_seamless" }) else { return nil }
         let parts = bundle.series.filter { $0.id != "jma_seamless" }.compactMap { other -> String? in
@@ -367,5 +480,11 @@ struct AnalysisScreen: View {
 
     private func reload(_ force: Bool) async {
         await model.load(place: places.selected, services: services, preferences: preferences, reload: force)
+    }
+
+    private func reloadPlaces(start: Bool) async {
+        if start { model.wantsPlaces = true }
+        guard model.wantsPlaces else { return }
+        await model.comparePlaces(selected: places.selected, favorites: places.favorites, services: services, preferences: preferences)
     }
 }

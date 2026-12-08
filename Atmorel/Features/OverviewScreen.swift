@@ -73,6 +73,7 @@ struct OverviewScreen: View {
             VStack(alignment: .leading, spacing: 28) {
                 officePicker
                 article
+                history
                 week
                 links
             }
@@ -86,6 +87,9 @@ struct OverviewScreen: View {
         .refreshable { await reload(true) }
         .task(id: "\(places.selected?.id.uuidString ?? "")-\(model.officeCode)-\(reloadToken)") {
             await model.load(place: places.selected, services: services, preferences: preferences, reload: false)
+            if case .loaded(let article, _, _) = model.article {
+                places.remember(article: article)
+            }
         }
     }
 
@@ -168,6 +172,72 @@ struct OverviewScreen: View {
                 .font(.caption)
                 .foregroundStyle(Palette.secondary)
             SourceStamp(source: "気象庁", moment: Freshness.phrase(from: article.fetchedAt))
+        }
+    }
+
+    private var history: some View {
+        let saved = places.overviews(officeCode: model.officeCode)
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("これまでの発表")
+                .font(.title3.weight(.medium))
+            Text("この端末が取得した原文だけを残します。決まった時刻に取りにいくことはしません。")
+                .font(.subheadline)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if saved.isEmpty {
+                Text("まだ残っている発表はありません。")
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.secondary)
+            } else if saved.count == 1 {
+                Text("残っている発表は、いまの1件です。")
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.secondary)
+            } else {
+                difference(saved[1].text, saved[0].text)
+                ForEach(saved) { item in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: item.publishingOffice)
+                            .font(.subheadline.weight(.medium))
+                        Text(verbatim: "\(item.targetArea) · \(Clock.dateTime(item.issuedAt ?? item.fetchedAt, zone: JMATime.zone))")
+                            .font(.caption)
+                            .foregroundStyle(Palette.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+                }
+                Text("上の本文が最新です。一覧は、この端末に残した発表時刻です。原文は改変していません。")
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func difference(_ before: String, _ after: String) -> some View {
+        let changes = TextDiff.changes(before: before, after: after)
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("前回との違い")
+                .font(.headline)
+            if changes.isEmpty {
+                Text("前回の原文と同じです。")
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.secondary)
+            } else {
+                Text("変わった行だけを、原文のまま並べます。")
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondary)
+                ForEach(Array(changes.prefix(24).enumerated()), id: \.offset) { _, change in
+                    Text(verbatim: "\(change.kind == .removed ? "前回" : "今回")  \(change.line.isEmpty ? "（空行）" : change.line)")
+                        .font(.body)
+                        .foregroundStyle(change.kind == .removed ? Palette.secondary : Palette.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if changes.count > 24 {
+                    Text(verbatim: "ほか \(changes.count - 24) 行あります。全文は上の原文です。")
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                }
+            }
         }
     }
 

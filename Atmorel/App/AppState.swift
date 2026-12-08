@@ -251,6 +251,29 @@ final class SavedPlace {
 }
 
 @Model
+final class SavedOverview {
+    var id: UUID
+    var officeCode: String
+    var publishingOffice: String
+    var targetArea: String
+    var headline: String
+    var text: String
+    var issuedAt: Date?
+    var fetchedAt: Date
+
+    init(_ article: OverviewArticle) {
+        id = UUID()
+        officeCode = article.officeCode
+        publishingOffice = article.publishingOffice
+        targetArea = article.targetArea
+        headline = article.headline ?? ""
+        text = article.text
+        issuedAt = article.issuedAt
+        fetchedAt = article.fetchedAt
+    }
+}
+
+@Model
 final class SavedSnapshot {
     var id: UUID
     var placeID: UUID
@@ -273,6 +296,7 @@ final class PlaceStore {
     var selected: Place?
     var favorites: [Place] = []
     var snapshots: [SavedSnapshot] = []
+    var overviewHistory: [SavedOverview] = []
     private let context: ModelContext
 
     init(container: ModelContainer) {
@@ -368,6 +392,26 @@ final class PlaceStore {
         snapshots = (try? context.fetch(FetchDescriptor<SavedSnapshot>(sortBy: [SortDescriptor(\.savedAt, order: .reverse)]))) ?? []
     }
 
+    func remember(article: OverviewArticle) {
+        let existing = overviewHistory.filter { $0.officeCode == article.officeCode }
+        if let latest = existing.max(by: { ($0.issuedAt ?? $0.fetchedAt) < ($1.issuedAt ?? $1.fetchedAt) }),
+           latest.text == article.text,
+           latest.headline == (article.headline ?? ""),
+           latest.issuedAt == article.issuedAt {
+            return
+        }
+        context.insert(SavedOverview(article))
+        purgeOverviews()
+        try? context.save()
+        reloadOverviews()
+    }
+
+    func overviews(officeCode: String) -> [SavedOverview] {
+        overviewHistory
+            .filter { $0.officeCode == officeCode }
+            .sorted { ($0.issuedAt ?? $0.fetchedAt) > ($1.issuedAt ?? $1.fetchedAt) }
+    }
+
     func deleteSnapshots() {
         let rows = (try? context.fetch(FetchDescriptor<SavedSnapshot>())) ?? []
         rows.forEach { context.delete($0) }
@@ -380,6 +424,24 @@ final class PlaceStore {
         selected = rows.first { $0.isSelected }?.place ?? rows.first?.place
         favorites = rows.filter(\.isFavorite).map(\.place)
         snapshots = (try? context.fetch(FetchDescriptor<SavedSnapshot>(sortBy: [SortDescriptor(\.savedAt, order: .reverse)]))) ?? []
+        reloadOverviews()
+    }
+
+    private func reloadOverviews() {
+        overviewHistory = (try? context.fetch(FetchDescriptor<SavedOverview>())) ?? []
+    }
+
+    private func purgeOverviews() {
+        let cutoff = Date().addingTimeInterval(-90 * 24 * 3600)
+        let rows = (try? context.fetch(FetchDescriptor<SavedOverview>())) ?? []
+        for row in rows where row.fetchedAt < cutoff {
+            context.delete(row)
+        }
+        let remaining = (try? context.fetch(FetchDescriptor<SavedOverview>())) ?? []
+        for items in Dictionary(grouping: remaining, by: \.officeCode).values {
+            let sorted = items.sorted { ($0.issuedAt ?? $0.fetchedAt) > ($1.issuedAt ?? $1.fetchedAt) }
+            for extra in sorted.dropFirst(30) { context.delete(extra) }
+        }
     }
 
     private func persist() {

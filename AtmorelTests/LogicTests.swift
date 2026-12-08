@@ -1,3 +1,4 @@
+import SwiftData
 import XCTest
 @testable import Atmorel
 
@@ -43,6 +44,66 @@ final class LogicTests: XCTestCase {
         let near = Station(id: "near", name: "近い", kana: "", englishName: nil, latitude: 35.01, longitude: 139.01, elevationMeters: 1, kind: .comprehensive, elements: "11100000")
         let nearby = Geo.within([far, near], latitude: 35.0, longitude: 139.0, kind: .comprehensive, limit: 8, meters: 80_000)
         XCTAssertEqual(nearby.map(\.id), ["near"])
+    }
+
+    func testPlaceContrastKeepsMissingProbability() {
+        let zone = TimeZone(identifier: "Asia/Tokyo")!
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let day = calendar.date(from: DateComponents(year: 2026, month: 12, day: 9))!
+        let afternoon = calendar.date(bySettingHour: 15, minute: 0, second: 0, of: day)!
+        let morning = calendar.date(bySettingHour: 10, minute: 0, second: 0, of: day)!
+        let tokyo = place("東京", zone: zone)
+        let osaka = place("大阪", zone: zone)
+        let bundle = forecastBundle(
+            current: 11,
+            hourly: [hour(afternoon, temperature: 10, probability: nil, gust: 4)],
+            daily: [dayPoint(day, maximum: 16, minimum: 5)]
+        )
+        let row = PlaceContrast.snapshot(place: tokyo, bundle: bundle, air: air(42), dayOffset: 0, moment: .afternoon, now: morning)
+        XCTAssertEqual(row.temperature, 10)
+        XCTAssertNil(row.probability)
+        XCTAssertNil(row.aqi)
+        XCTAssertEqual(row.maximum, 16)
+        let later = PlaceContrast.snapshot(place: osaka, bundle: forecastBundle(current: 20, hourly: [hour(afternoon, temperature: 14, probability: 40, gust: 4)], daily: []), air: nil, dayOffset: 0, moment: .afternoon, now: morning)
+        XCTAssertEqual(PlaceContrast.sentence([row, later], moment: .afternoon), "大阪は東京より4.0℃高くなりそうです。")
+        let nowRow = PlaceContrast.snapshot(place: tokyo, bundle: bundle, air: air(42), dayOffset: 1, moment: .now, now: morning)
+        XCTAssertEqual(nowRow.aqi, 42)
+        XCTAssertEqual(nowRow.temperature, 11)
+        let distant = PlaceContrast.snapshot(place: tokyo, bundle: forecastBundle(current: nil, hourly: [hour(morning, temperature: 8, probability: nil, gust: nil)], daily: []), air: nil, dayOffset: 0, moment: .evening, now: morning)
+        XCTAssertNil(distant.temperature)
+        XCTAssertNil(PlaceContrast.sentence([row, PlaceSnapshot(id: UUID(), name: "欠測", zoneID: zone.identifier, valid: nil, temperature: nil, apparent: nil, maximum: nil, minimum: nil, probability: nil, precipitation: nil, dayPrecipitation: nil, wind: nil, gust: nil, snowDepth: nil, aqi: nil, sunrise: nil, sunset: nil, modelID: nil)], moment: .afternoon))
+    }
+
+    func testOverviewDiffKeepsTheOriginalLines() {
+        let changes = TextDiff.changes(before: "そのまま\n雨", after: "そのまま\n晴れ")
+        XCTAssertEqual(changes.map(\.line), ["雨", "晴れ"])
+        XCTAssertEqual(changes.map(\.kind), [.removed, .added])
+        XCTAssertTrue(TextDiff.changes(before: "同じ\n行", after: "同じ\n行").isEmpty)
+    }
+
+    @MainActor
+    func testOverviewHistorySkipsTheSameText() throws {
+        let schema = Schema([SavedPlace.self, SavedSnapshot.self, SavedOverview.self])
+        let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+        let container = try ModelContainer(for: schema, configurations: configuration)
+        let store = PlaceStore(container: container)
+        let issued = Date(timeIntervalSince1970: 1_700_000_000)
+        let article = OverviewArticle(
+            officeCode: "130000", publishingOffice: "気象庁", targetArea: "東京都",
+            headline: "見出し", text: "あ\nい", issuedAt: issued, fetchedAt: Date()
+        )
+        store.remember(article: article)
+        store.remember(article: article)
+        XCTAssertEqual(store.overviews(officeCode: "130000").count, 1)
+        var next = article
+        next.text = "あ\nう"
+        next.issuedAt = issued.addingTimeInterval(3600)
+        next.fetchedAt = Date().addingTimeInterval(60)
+        store.remember(article: next)
+        let saved = store.overviews(officeCode: "130000")
+        XCTAssertEqual(saved.map(\.text), ["あ\nう", "あ\nい"])
+        XCTAssertEqual(TextDiff.changes(before: saved[1].text, after: saved[0].text).map(\.line), ["い", "う"])
     }
 
     func testNearestDoesNotMixKinds() {
@@ -371,6 +432,43 @@ final class LogicTests: XCTestCase {
             "https://www.jma.go.jp/bosai/jmatile/data/nowc/20261208123500/none/20261208124000/surf/hrpns/8/227/100.png"
         )
         XCTAssertNil(RadarTiles.tile(basetime: "bad", validtime: "20261208124000", z: 8, x: 1, y: 1))
+    }
+
+    private func place(_ name: String, zone: TimeZone) -> Place {
+        Place(
+            id: UUID(), name: name, detail: "", latitude: 35, longitude: 139,
+            timeZoneID: zone.identifier, countryCode: "JP", administrativeArea: "東京都",
+            locality: name, isCurrentLocation: false, officeCode: "", altitudeMeters: nil, altitudeAccuracy: nil
+        )
+    }
+
+    private func hour(_ time: Date, temperature: Double?, probability: Double?, gust: Double?) -> HourPoint {
+        HourPoint(
+            time: time, temperature: temperature, apparent: temperature, humidity: nil, dewPoint: nil,
+            code: nil, precipitationProbability: probability, precipitation: 0.2, windSpeed: 3, windDirection: nil,
+            gust: gust, pressureMSL: nil, surfacePressure: nil, visibility: nil, uvIndex: nil, snowDepth: nil, cloudCover: nil
+        )
+    }
+
+    private func dayPoint(_ time: Date, maximum: Double, minimum: Double) -> DayPoint {
+        DayPoint(
+            time: time, code: nil, maximum: maximum, minimum: minimum, precipitationSum: 1,
+            precipitationProbability: nil, windMax: nil, gustMax: nil, sunrise: time, sunset: time, uvMax: nil
+        )
+    }
+
+    private func forecastBundle(current: Double?, hourly: [HourPoint], daily: [DayPoint]) -> ForecastBundle {
+        ForecastBundle(
+            timeZoneID: "Asia/Tokyo", utcOffsetSeconds: 32400, modelID: "jma_seamless", fetchedAt: Date(),
+            currentTime: hourly.first?.time, temperature: current, apparent: current, humidity: nil, code: nil,
+            isDay: true, precipitation: 0, rain: nil, showers: nil, snowfall: nil, pressureMSL: nil,
+            surfacePressure: nil, windSpeed: 2, windDirection: nil, gust: 4, cloudCover: nil, hourly: hourly,
+            daily: daily, notes: []
+        )
+    }
+
+    private func air(_ aqi: Double) -> AirReading {
+        AirReading(fetchedAt: Date(), validAt: Date(), pm25: nil, pm10: nil, usAQI: aqi, europeanAQI: nil, pollen: [:])
     }
 }
 

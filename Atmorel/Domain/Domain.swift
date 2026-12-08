@@ -283,6 +283,155 @@ struct ForecastBundle: Equatable, Codable, Sendable {
     }
 }
 
+enum PlaceMoment: String, CaseIterable, Identifiable, Sendable {
+    case now, morning, afternoon, evening
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .now: return String(localized: "いま")
+        case .morning: return String(localized: "朝")
+        case .afternoon: return String(localized: "昼")
+        case .evening: return String(localized: "夜")
+        }
+    }
+    var hour: Int? {
+        switch self {
+        case .now: return nil
+        case .morning: return 9
+        case .afternoon: return 15
+        case .evening: return 21
+        }
+    }
+}
+
+struct PlaceSnapshot: Equatable, Sendable, Identifiable {
+    var id: UUID
+    var name: String
+    var zoneID: String
+    var valid: Date?
+    var temperature: Double?
+    var apparent: Double?
+    var maximum: Double?
+    var minimum: Double?
+    var probability: Double?
+    var precipitation: Double?
+    var dayPrecipitation: Double?
+    var wind: Double?
+    var gust: Double?
+    var snowDepth: Double?
+    var aqi: Double?
+    var sunrise: Date?
+    var sunset: Date?
+    var modelID: String?
+    var zone: TimeZone { TimeZone(identifier: zoneID) ?? .current }
+}
+
+enum PlaceContrast {
+    static func snapshot(place: Place, bundle: ForecastBundle, air: AirReading?, dayOffset: Int, moment: PlaceMoment, now: Date = Date()) -> PlaceSnapshot {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = place.timeZone
+        let day = calendar.date(byAdding: .day, value: moment == .now ? 0 : dayOffset, to: calendar.startOfDay(for: now))
+        let daily = day.flatMap { start in bundle.daily.first { calendar.isDate($0.time, inSameDayAs: start) } }
+        let hourPoint: HourPoint?
+        let valid: Date?
+        let temperature: Double?
+        let apparent: Double?
+        let precipitation: Double?
+        let wind: Double?
+        let gust: Double?
+        let snow: Double?
+        if moment == .now {
+            valid = bundle.currentTime
+            temperature = finite(bundle.temperature)
+            apparent = finite(bundle.apparent)
+            precipitation = finite(bundle.precipitation)
+            wind = finite(bundle.windSpeed)
+            gust = finite(bundle.gust)
+            snow = finite(bundle.snowDepthNow)
+            hourPoint = matched(bundle.hourly, to: bundle.currentTime ?? now)
+        } else if let day, let hour = moment.hour, let target = calendar.date(bySettingHour: hour, minute: 0, second: 0, of: day),
+                  let point = matched(bundle.hourly, to: target) {
+            hourPoint = point
+            valid = point.time
+            temperature = finite(point.temperature)
+            apparent = finite(point.apparent)
+            precipitation = finite(point.precipitation)
+            wind = finite(point.windSpeed)
+            gust = finite(point.gust)
+            snow = finite(point.snowDepth)
+        } else {
+            hourPoint = nil
+            valid = nil
+            temperature = nil
+            apparent = nil
+            precipitation = nil
+            wind = nil
+            gust = nil
+            snow = nil
+        }
+        return PlaceSnapshot(
+            id: place.id,
+            name: place.name,
+            zoneID: place.timeZoneID,
+            valid: valid,
+            temperature: temperature,
+            apparent: apparent,
+            maximum: finite(daily?.maximum),
+            minimum: finite(daily?.minimum),
+            probability: finite(hourPoint?.precipitationProbability),
+            precipitation: precipitation,
+            dayPrecipitation: finite(daily?.precipitationSum),
+            wind: wind,
+            gust: gust,
+            snowDepth: snow,
+            aqi: moment == .now ? finite(air?.usAQI) : nil,
+            sunrise: daily?.sunrise,
+            sunset: daily?.sunset,
+            modelID: bundle.modelID
+        )
+    }
+
+    static func sentence(_ rows: [PlaceSnapshot], moment: PlaceMoment) -> String? {
+        let temperatures = rows.compactMap { row -> (String, Double)? in
+            guard let value = row.temperature else { return nil }
+            return (row.name, value)
+        }
+        if let warm = temperatures.max(by: { $0.1 < $1.1 }),
+           let cool = temperatures.min(by: { $0.1 < $1.1 }),
+           warm.0 != cool.0 {
+            let delta = warm.1 - cool.1
+            if delta >= 3 {
+                let amount = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), delta)
+                if moment == .now {
+                    return String(localized: "\(warm.0)は\(cool.0)より\(amount)℃高いです。")
+                }
+                return String(localized: "\(warm.0)は\(cool.0)より\(amount)℃高くなりそうです。")
+            }
+        }
+        guard let gust = rows.compactMap({ row -> (String, Double)? in
+            guard let value = row.gust, value >= 10 else { return nil }
+            return (row.name, value)
+        }).max(by: { $0.1 < $1.1 }) else { return nil }
+        let amount = Measure.number(gust.1, digits: 1)
+        if moment == .now {
+            return String(localized: "\(gust.0)の瞬間風速は\(amount) m/sです。")
+        }
+        return String(localized: "\(gust.0)の瞬間風速は\(amount) m/sになりそうです。")
+    }
+
+    private static func matched(_ hours: [HourPoint], to target: Date?) -> HourPoint? {
+        guard let target else { return nil }
+        guard let nearest = hours.min(by: { abs($0.time.timeIntervalSince(target)) < abs($1.time.timeIntervalSince(target)) }) else { return nil }
+        guard abs(nearest.time.timeIntervalSince(target)) <= 90 * 60 else { return nil }
+        return nearest
+    }
+
+    private static func finite(_ value: Double?) -> Double? {
+        guard let value, value.isFinite else { return nil }
+        return value
+    }
+}
+
 struct AirReading: Equatable, Codable, Sendable {
     var fetchedAt: Date
     var validAt: Date?
@@ -301,6 +450,55 @@ struct OverviewArticle: Equatable, Sendable {
     var text: String
     var issuedAt: Date?
     var fetchedAt: Date
+}
+
+enum TextDiff {
+    struct Change: Equatable {
+        enum Kind: Equatable { case removed, added }
+        var kind: Kind
+        var line: String
+    }
+
+    /// Line comparison. Each returned line is copied from the source text and is not rewritten.
+    static func changes(before: String, after: String) -> [Change] {
+        let old = before.components(separatedBy: "\n")
+        let new = after.components(separatedBy: "\n")
+        if old == new { return [] }
+        if old == [""] { return new.map { Change(kind: .added, line: $0) } }
+        if new == [""] { return old.map { Change(kind: .removed, line: $0) } }
+        let table = lengths(old, new)
+        var reversed: [Change] = []
+        var i = old.count
+        var j = new.count
+        while i > 0 || j > 0 {
+            if i > 0, j > 0, old[i - 1] == new[j - 1] {
+                i -= 1
+                j -= 1
+            } else if j > 0, i == 0 || table[i][j - 1] >= table[i - 1][j] {
+                reversed.append(Change(kind: .added, line: new[j - 1]))
+                j -= 1
+            } else {
+                reversed.append(Change(kind: .removed, line: old[i - 1]))
+                i -= 1
+            }
+        }
+        return reversed.reversed()
+    }
+
+    private static func lengths(_ old: [String], _ new: [String]) -> [[Int]] {
+        var table = Array(repeating: Array(repeating: 0, count: new.count + 1), count: old.count + 1)
+        guard old.count > 0, new.count > 0 else { return table }
+        for i in 1...old.count {
+            for j in 1...new.count {
+                if old[i - 1] == new[j - 1] {
+                    table[i][j] = table[i - 1][j - 1] + 1
+                } else {
+                    table[i][j] = max(table[i - 1][j], table[i][j - 1])
+                }
+            }
+        }
+        return table
+    }
 }
 
 struct ForecastSlot: Identifiable, Equatable, Sendable {

@@ -32,7 +32,7 @@ struct AtmorelApp: App {
     }
 
     private static func makeContainer(inMemory: Bool) -> ModelContainer {
-        let schema = Schema([SavedPlace.self, SavedSnapshot.self])
+        let schema = Schema([SavedPlace.self, SavedSnapshot.self, SavedOverview.self])
         let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: inMemory)
         if let container = try? ModelContainer(for: schema, configurations: configuration) {
             return container
