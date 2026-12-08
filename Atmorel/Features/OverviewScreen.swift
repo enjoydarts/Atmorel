@@ -70,17 +70,19 @@ struct OverviewScreen: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 28) {
                 officePicker
                 article
                 week
                 links
             }
-            .padding(16)
+            .padding(.horizontal, 22)
+            .padding(.vertical, 16)
             .frame(maxWidth: 760)
             .frame(maxWidth: .infinity)
         }
-        .background(Palette.background)
+        .background(SkyBackground(code: nil, isDay: nil))
+        .toolbarBackground(.hidden, for: .navigationBar)
         .refreshable { await reload(true) }
         .task(id: "\(places.selected?.id.uuidString ?? "")-\(model.officeCode)-\(reloadToken)") {
             await model.load(place: places.selected, services: services, preferences: preferences, reload: false)
@@ -158,7 +160,7 @@ struct OverviewScreen: View {
             }
             Text(verbatim: article.text)
                 .font(.body)
-                .lineSpacing(6)
+                .lineSpacing(10)
                 .foregroundStyle(Palette.text)
                 .frame(maxWidth: 680, alignment: .leading)
                 .textSelection(.enabled)

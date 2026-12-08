@@ -6,62 +6,6 @@ struct WebLink: Identifiable {
     var id: String { url.absoluteString }
 }
 
-struct RadarScreen: View {
-    @State private var safari: WebLink?
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Card {
-                    VStack(alignment: .leading, spacing: 12) {
-                        SectionTitle(title: "雨雲")
-                        Text("高解像度ナウキャストのタイル座標と凡例は、この版では契約を確認できていません。地図への推測実装は入れていません。")
-                            .font(.body)
-                            .foregroundStyle(Palette.text)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Button {
-                            safari = WebLink(url: OfficialLinks.nowcast)
-                        } label: {
-                            Label("気象庁の雨雲レーダーを開く", systemImage: "map")
-                                .font(.body.weight(.semibold))
-                                .frame(maxWidth: .infinity, minHeight: 52)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(Palette.accent)
-                        Text("アプリ内ブラウザで公式ページを開きます。再生や凡例は気象庁のページに従ってください。")
-                            .font(.caption)
-                            .foregroundStyle(Palette.secondary)
-                    }
-                }
-                Card {
-                    VStack(alignment: .leading, spacing: 4) {
-                        SectionTitle(title: "関連する公式ページ")
-                        officialLink("雷・衛星・台風を含む防災情報", OfficialLinks.portal)
-                        officialLink("警報・注意報", OfficialLinks.warnings)
-                        officialLink("天気図", OfficialLinks.weatherMap)
-                    }
-                }
-            }
-            .padding(16)
-        }
-        .background(Palette.background)
-        .sheet(item: $safari) { link in
-            SafariSheet(url: link.url)
-                .ignoresSafeArea()
-        }
-    }
-
-    private func officialLink(_ title: String, _ url: URL) -> some View {
-        Button {
-            safari = WebLink(url: url)
-        } label: {
-            Label(title, systemImage: "arrow.up.right.square")
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-        }
-        .buttonStyle(PressStyle())
-    }
-}
-
 struct SafariSheet: UIViewControllerRepresentable {
     let url: URL
     func makeUIViewController(context: Context) -> SFSafariViewController {
@@ -205,6 +149,20 @@ struct PlaceSheet: View {
                         Label("現在地を使う", systemImage: "location")
                             .frame(minHeight: 44)
                     }
+                    .accessibilityIdentifier("use-current-location")
+                    if location.waiting {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("現在地を取得しています")
+                                .font(.footnote)
+                                .foregroundStyle(Palette.secondary)
+                        }
+                    }
+                    if let message = location.message {
+                        Text(message)
+                            .font(.footnote)
+                            .foregroundStyle(Palette.secondary)
+                    }
                     Text("拒否しても、検索とお気に入りで使えます。")
                         .font(.footnote)
                         .foregroundStyle(Palette.secondary)
@@ -332,7 +290,12 @@ struct RootView: View {
         .sheet(isPresented: $showPlaces) { PlaceSheet() }
         .sheet(isPresented: $showSettings) { SettingsScreen() }
         .task(id: location.token) {
+            let token = location.token
+            let epoch = location.requestEpoch
             await places.apply(location: location.fix, mode: preferences.locationMode)
+            if location.finishApply(token: token, epoch: epoch, gotCurrent: places.selected?.isCurrentLocation == true) {
+                showPlaces = false
+            }
             reloadToken += 1
         }
         .onChange(of: scenePhase) { _, phase in
@@ -397,7 +360,7 @@ struct RootView: View {
                     content()
                 }
             }
-            .navigationTitle(tab.title)
+            .navigationTitle(tab == .weather ? "" : tab.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { if sizeClass != .regular { placeButton } }
@@ -415,9 +378,13 @@ struct RootView: View {
                 Text(verbatim: places.selected?.name ?? String(localized: "地点を選ぶ"))
                     .lineLimit(1)
             }
+            .font(.subheadline.weight(.medium))
+            .padding(.horizontal, 12)
             .frame(minHeight: 44)
+            .background(.ultraThinMaterial, in: Capsule())
         }
         .accessibilityLabel(String(localized: "地点を変更"))
+        .accessibilityValue(places.selected?.name ?? String(localized: "未選択"))
         .accessibilityIdentifier("place-button")
     }
 
@@ -432,14 +399,14 @@ struct RootView: View {
 
     private var welcome: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
+            VStack(alignment: .leading, spacing: 28) {
                 Text("Atmorel")
-                    .font(.largeTitle.weight(.semibold))
+                    .font(.largeTitle.weight(.medium))
                     .foregroundStyle(Palette.text)
                 Text("予報の、その先へ。")
-                    .font(.title3)
+                    .font(.title2.weight(.regular))
                     .foregroundStyle(Palette.secondary)
-                Text("日本の公式情報と数値予報を、同じ地点で読みます。観測とモデル推計は分けて示します。")
+                Text("いまの空を、まず。観測や原文は、そのあとで。")
                     .font(.body)
                     .foregroundStyle(Palette.text)
                     .fixedSize(horizontal: false, vertical: true)
@@ -452,9 +419,9 @@ struct RootView: View {
                 .tint(Palette.accent)
                 .accessibilityIdentifier("place-empty")
             }
-            .padding(24)
+            .padding(28)
             .frame(maxWidth: 640, alignment: .leading)
         }
-        .background(Palette.background)
+        .background(SkyBackground(code: nil, isDay: true))
     }
 }

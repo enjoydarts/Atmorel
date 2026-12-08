@@ -6,6 +6,7 @@ final class WeatherModel {
     var forecast: LoadPhase<ForecastBundle> = .idle
     var air: LoadPhase<AirReading> = .idle
     var warnings: LoadPhase<WarningBulletin> = .idle
+    var chance: LoadPhase<ForecastBundle> = .idle
     var selectedHour: Date?
 
     func load(place: Place?, services: AppServices, preferences: Preferences, places: PlaceStore, reload: Bool) async {
@@ -13,6 +14,7 @@ final class WeatherModel {
             forecast = .idle
             air = .idle
             warnings = .idle
+            chance = .idle
             return
         }
         let placeID = place.id
@@ -23,7 +25,26 @@ final class WeatherModel {
         async let forecastJob: Void = loadForecast(place: place, placeID: placeID, services: services, preferences: preferences, places: places, policy: policy, model: modelID)
         async let airJob: Void = loadAir(place: place, placeID: placeID, services: services, places: places, policy: policy)
         async let warningJob: Void = loadWarningsIfNeeded(place: place, placeID: placeID, services: services, places: places, policy: policy)
-        _ = await (forecastJob, airJob, warningJob)
+        async let chanceJob: Void = loadChanceIfNeeded(place: place, placeID: placeID, services: services, places: places, policy: policy, model: modelID)
+        _ = await (forecastJob, airJob, warningJob, chanceJob)
+    }
+
+    private func loadChanceIfNeeded(place: Place, placeID: UUID, services: AppServices, places: PlaceStore, policy: NetworkPolicy, model: String?) async {
+        guard model == "jma_seamless" else {
+            chance = .idle
+            return
+        }
+        let previous = chance.value
+        if previous == nil { chance = .loading }
+        do {
+            let remote = try await services.forecasts.precipitationProbability(place: place, policy: policy)
+            guard !Task.isCancelled, places.selected?.id == placeID else { return }
+            chance = .loaded(remote.value, fetchedAt: remote.value.fetchedAt, stale: remote.stale)
+        } catch {
+            guard !Task.isCancelled, places.selected?.id == placeID else { return }
+            let message = UserMessage.describe(error)
+            if !message.isEmpty { chance = .failed(message, stale: previous) }
+        }
     }
 
     private func loadWarningsIfNeeded(place: Place, placeID: UUID, services: AppServices, places: PlaceStore, policy: NetworkPolicy) async {
@@ -97,31 +118,38 @@ struct WeatherScreen: View {
     @Environment(AppServices.self) private var services
     @Environment(PlaceStore.self) private var places
     @Environment(Preferences.self) private var preferences
-    @Environment(\.accessibilityReduceMotion) private var reduce
+    @Environment(\.colorScheme) private var scheme
+    @ScaledMetric(relativeTo: .largeTitle) private var heroSize = 84
+    @ScaledMetric(relativeTo: .title2) private var medallion = 92
     @State private var model = WeatherModel()
     var reloadToken: Int
 
     var body: some View {
+        let bundle = model.forecast.value
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 36) {
                 if let place = places.selected {
-                    if preferences.bikeMode { bikeBanner }
-                    if let bundle = model.forecast.value {
+                    if let bundle {
                         content(bundle, place: place)
                     } else if case .loading = model.forecast {
-                        ProgressView("予報を取得しています")
-                            .frame(maxWidth: .infinity, minHeight: 120)
+                        ProgressView("空の様子を見ています")
+                            .font(.body)
+                            .frame(maxWidth: .infinity, minHeight: 180)
                     }
                     if let message = model.forecast.failure {
-                        Card { FailureNote(message: message) { Task { await reload(true) } } }
+                        FailureNote(message: message) { Task { await reload(true) } }
+                            .padding(.top, 8)
                     }
                 }
             }
-            .padding(16)
-            .frame(maxWidth: 1100)
+            .padding(.horizontal, 22)
+            .padding(.top, 12)
+            .padding(.bottom, 40)
+            .frame(maxWidth: 880)
             .frame(maxWidth: .infinity)
         }
-        .background(Palette.background)
+        .background(SkyBackground(code: bundle?.code, isDay: bundle?.isDay))
+        .toolbarBackground(.hidden, for: .navigationBar)
         .refreshable { await reload(true) }
         .task(id: taskKey) { await reload(false) }
     }
@@ -131,97 +159,125 @@ struct WeatherScreen: View {
     }
 
     private var bikeBanner: some View {
-        Label("止まってから確認してください。運転中の操作は想定していません。", systemImage: "bicycle")
-            .font(.subheadline.weight(.semibold))
+        Text("止まってから見てください。")
+            .font(.subheadline)
             .foregroundStyle(Palette.navy)
-            .padding(16)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Palette.solar, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(Palette.solar.opacity(0.85), in: Capsule())
     }
 
     @ViewBuilder
     private func content(_ bundle: ForecastBundle, place: Place) -> some View {
-        if model.forecast.isStale {
-            StaleNotice(text: String(localized: "保存済みの予報です。") + Freshness.phrase(from: bundle.fetchedAt))
-        }
-        if preferences.bikeMode {
-            bikeMetrics(bundle)
-        }
         hero(bundle, place: place)
-        warningCard(place)
+        if preferences.bikeMode { bikeBanner }
+        if preferences.bikeMode { bikeMetrics(bundle) }
+        if model.forecast.isStale {
+            Text("少し前に保存した予報です。\(Freshness.phrase(from: bundle.fetchedAt))")
+                .font(.footnote)
+                .foregroundStyle(Palette.secondary)
+        }
         hourly(bundle, place: place)
-        charts(bundle, place: place)
         daily(bundle, place: place)
+        warningCard(place)
         details(bundle, place: place)
         airCard
-        Text("緊急時は気象庁など公式情報を確認してください。このアプリだけで安全の判断をしないでください。")
+        charts(bundle, place: place)
+        Text(verbatim: "\(modelName(bundle.modelID))の推計です。観測値とは分けています。緊急時は公式情報を確認してください。")
             .font(.footnote)
             .foregroundStyle(Palette.secondary)
             .fixedSize(horizontal: false, vertical: true)
     }
 
     private func hero(_ bundle: ForecastBundle, place: Place) -> some View {
-        let zone = place.timeZone
         let today = bundle.daily.first
-        return Card {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("モデル推計")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Palette.accent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Palette.mist, in: Capsule())
-                    Spacer()
-                    Image(systemName: WeatherCode.symbol(code: bundle.code, isDay: bundle.isDay))
-                        .font(.title2)
-                        .foregroundStyle(Palette.accent)
-                        .accessibilityHidden(true)
+        let insight = WeatherInsight.sentence(
+            code: bundle.code,
+            temperature: bundle.temperature,
+            apparent: bundle.apparent,
+            wind: bundle.windSpeed,
+            overnightLow: today?.minimum,
+            rainLater: WeatherInsight.rainLater(bundle.hourly)
+        )
+        return VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(WeatherCode.label(code: bundle.code))
+                        .font(.title2.weight(.medium))
+                        .foregroundStyle(Palette.text)
+                    Text(verbatim: Measure.temperature(bundle.temperature, unit: preferences.temperature))
+                        .font(.system(size: heroSize, weight: .light, design: .rounded).monospacedDigit())
+                        .foregroundStyle(TemperatureInk.color(bundle.temperature, scheme: scheme))
+                        .minimumScaleFactor(0.4)
+                        .lineLimit(1)
                 }
-                Text(verbatim: Measure.temperature(bundle.temperature, unit: preferences.temperature))
-                    .font(.system(size: 52, weight: .medium, design: .rounded).monospacedDigit())
-                    .foregroundStyle(Palette.text)
-                    .minimumScaleFactor(0.5)
-                    .lineLimit(1)
-                Text(WeatherCode.label(code: bundle.code))
+                Spacer(minLength: 8)
+                WeatherMedallion(code: bundle.code, isDay: bundle.isDay, diameter: medallion)
+            }
+            if today?.minimum != nil || today?.maximum != nil {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(alignment: .firstTextBaseline) {
+                        labeled("最低", Measure.temperature(today?.minimum, unit: preferences.temperature), celsius: today?.minimum)
+                        Spacer(minLength: 8)
+                        labeled("体感", Measure.temperature(bundle.apparent, unit: preferences.temperature), celsius: bundle.apparent, alignment: .center)
+                        Spacer(minLength: 8)
+                        labeled("最高", Measure.temperature(today?.maximum, unit: preferences.temperature), celsius: today?.maximum, alignment: .trailing)
+                    }
+                    TemperatureScale(low: today?.minimum, high: today?.maximum, marker: bundle.apparent)
+                        .frame(height: 16)
+                }
+            } else {
+                labeled("体感", Measure.temperature(bundle.apparent, unit: preferences.temperature), celsius: bundle.apparent)
+            }
+            if let insight {
+                Text(insight)
                     .font(.title3)
                     .foregroundStyle(Palette.text)
-                Text(String(localized: "体感 \(Measure.temperature(bundle.apparent, unit: preferences.temperature))"))
-                    .font(.body.monospacedDigit())
-                    .foregroundStyle(Palette.secondary)
-                Text(verbatim: "\(Measure.temperature(today?.minimum, unit: preferences.temperature))  /  \(Measure.temperature(today?.maximum, unit: preferences.temperature))")
-                    .font(.body.monospacedDigit())
-                    .foregroundStyle(Palette.text)
-                    .accessibilityLabel(String(localized: "最低 \(Measure.temperature(today?.minimum, unit: preferences.temperature))、最高 \(Measure.temperature(today?.maximum, unit: preferences.temperature))"))
-                SourceStamp(
-                    source: modelName(bundle.modelID),
-                    moment: Clock.dateTime(bundle.currentTime, zone: zone)
-                )
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            if let shift = outlook(bundle) {
+                Text(shift)
+                    .font(.body)
+                    .foregroundStyle(Palette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text(heroCaption(bundle, place: place))
+                .font(.footnote)
+                .foregroundStyle(Palette.secondary)
         }
         .accessibilityElement(children: .combine)
     }
 
+    private func labeled(_ title: String, _ value: String, celsius: Double?, alignment: HorizontalAlignment = .leading) -> some View {
+        VStack(alignment: alignment, spacing: 2) {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(Palette.secondary)
+            Text(verbatim: value)
+                .font(.title3.weight(.medium).monospacedDigit())
+                .foregroundStyle(TemperatureInk.color(celsius, scheme: scheme))
+        }
+    }
+
     @ViewBuilder
     private func warningCard(_ place: Place) -> some View {
-        Card {
-            VStack(alignment: .leading, spacing: 12) {
-                SectionTitle(title: "警報・注意報")
-                switch model.warnings {
-                case .idle, .loading:
-                    Text("発表の取得前です。未取得を「警報なし」とは扱いません。")
-                        .font(.subheadline)
-                        .foregroundStyle(Palette.secondary)
-                case .failed(let message, let stale):
-                    Text(message).font(.subheadline).foregroundStyle(Palette.text)
-                    if let stale { warningBody(stale) }
-                case .loaded(let bulletin, _, _):
-                    warningBody(bulletin)
-                }
-                Link(destination: OfficialLinks.warnings) {
-                    Label("気象庁の警報・注意報を開く", systemImage: "arrow.up.right.square")
-                        .frame(minHeight: 44)
-                }
+        VStack(alignment: .leading, spacing: 8) {
+            switch model.warnings {
+            case .idle, .loading:
+                Text("警報・注意報は、取得できるまで「なし」とは書きません。")
+                    .font(.footnote)
+                    .foregroundStyle(Palette.secondary)
+            case .failed(let message, let stale):
+                Text(message).font(.subheadline).foregroundStyle(Palette.text)
+                if let stale { warningBody(stale) }
+            case .loaded(let bulletin, _, _):
+                warningBody(bulletin)
+            }
+            Link(destination: OfficialLinks.warnings) {
+                Text("気象庁の発表を開く")
+                    .font(.subheadline)
+                    .frame(minHeight: 44, alignment: .leading)
             }
         }
     }
@@ -229,9 +285,7 @@ struct WeatherScreen: View {
     @ViewBuilder
     private func warningBody(_ bulletin: WarningBulletin) -> some View {
         if let issued = bulletin.issuedAt, Date().timeIntervalSince(issued) > 24 * 3600 {
-            Text("この発表は24時間より前のものです。現在の状況は公式ページで確認してください。")
-                .font(.subheadline)
-                .foregroundStyle(Palette.navy)
+            StaleNotice(text: "この発表は24時間より前のものです。現在の状況は公式ページで確認してください。")
         }
         if let issued = bulletin.issuedAt {
             Text(verbatim: "\(bulletin.officeName) · \(Clock.dateTime(issued, zone: JMATime.zone))")
@@ -252,9 +306,7 @@ struct WeatherScreen: View {
                 .foregroundStyle(Palette.secondary)
         }
         ForEach(active.prefix(12)) { line in
-            Text(verbatim: "\(line.areaName)  \(line.name ?? line.code ?? "")  \(line.status)")
-                .font(.subheadline)
-                .foregroundStyle(Palette.text)
+            warningChip(line)
         }
         if !lifted.isEmpty {
             Text(String(format: String(localized: "解除 %lld件"), lifted.count))
@@ -263,136 +315,339 @@ struct WeatherScreen: View {
         }
     }
 
+    private func warningChip(_ line: WarningLine) -> some View {
+        let tint = warningTint(line.name ?? line.code ?? "")
+        return HStack(alignment: .center, spacing: 10) {
+            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                .fill(tint)
+                .frame(width: 5, height: 28)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: line.name ?? line.code ?? line.status)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Palette.text)
+                Text(verbatim: line.areaName)
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+
+    private func warningTint(_ name: String) -> Color {
+        if name.contains("特別警報") { return Color(red: 0.48, green: 0.22, blue: 0.58) }
+        if name.contains("警報") { return Color(red: 0.74, green: 0.22, blue: 0.22) }
+        if name.contains("注意報") { return Color(red: 0.78, green: 0.56, blue: 0.10) }
+        return Palette.accent
+    }
+
     private func hourly(_ bundle: ForecastBundle, place: Place) -> some View {
         let hours = Array(bundle.hourly.prefix(48))
-        return Card {
-            VStack(alignment: .leading, spacing: 12) {
-                SectionTitle(title: "48時間")
-                if let selected = model.selectedHour, let hour = hours.first(where: { $0.time == selected }) {
-                    Text(verbatim: "\(Clock.hour(hour.time, zone: place.timeZone))  \(Measure.temperature(hour.temperature, unit: preferences.temperature))  \(Measure.percent(hour.precipitationProbability))")
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(Palette.text)
+        let today = bundle.daily
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("これからの時間")
+                    .font(.title3.weight(.medium))
+                Spacer()
+                Label(usesOtherChance(bundle) ? "降水確率" : "雨", systemImage: "drop.fill")
+                    .font(.caption)
+                    .foregroundStyle(RainInk.color(probability: 70, scheme: scheme))
+                    .accessibilityHidden(true)
+            }
+            RainRibbon(hours: hours.map { hour in
+                var copy = hour
+                if let chance = shownChance(hour, bundle: bundle) {
+                    copy.precipitationProbability = chance
                 }
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 8) {
-                        ForEach(hours) { hour in
-                            Button {
-                                model.selectedHour = hour.time
-                            } label: {
-                                VStack(spacing: 6) {
-                                    Text(Clock.hour(hour.time, zone: place.timeZone))
-                                        .font(.caption)
-                                    Image(systemName: WeatherCode.symbol(code: hour.code, isDay: nil))
-                                        .accessibilityHidden(true)
-                                    Text(verbatim: Measure.temperature(hour.temperature, unit: preferences.temperature))
-                                        .font(.subheadline.monospacedDigit())
-                                    Text(verbatim: Measure.percent(hour.precipitationProbability))
-                                        .font(.caption.monospacedDigit())
-                                    Image(systemName: "drop")
-                                        .font(.caption2)
-                                        .accessibilityHidden(true)
+                return copy
+            })
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 6) {
+                    ForEach(hours) { hour in
+                        let selected = model.selectedHour == hour.time
+                        Button {
+                            model.selectedHour = hour.time
+                        } label: {
+                            VStack(spacing: 8) {
+                                Text(Clock.hour(hour.time, zone: place.timeZone))
+                                    .font(.caption2)
+                                    .foregroundStyle(Palette.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.7)
+                                WeatherMedallion(code: hour.code, isDay: daylight(hour.time, days: today, zone: place.timeZone), diameter: 36)
+                                Text(verbatim: Measure.temperature(hour.temperature, unit: preferences.temperature))
+                                    .font(.callout.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(TemperatureInk.color(hour.temperature, scheme: scheme))
+                                if selected {
+                                    let chance = shownChance(hour, bundle: bundle)
+                                    Text(verbatim: Measure.percent(chance))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(chance == nil ? Palette.secondary : RainInk.color(probability: chance ?? 0, scheme: scheme))
                                 }
-                                .foregroundStyle(Palette.text)
-                                .frame(width: 72, height: 128)
-                                .background(model.selectedHour == hour.time ? Palette.mist : Color.clear, in: RoundedRectangle(cornerRadius: 12))
                             }
-                            .buttonStyle(PressStyle())
-                            .accessibilityLabel(Text(verbatim: "\(Clock.hour(hour.time, zone: place.timeZone)) \(WeatherCode.label(code: hour.code)) \(Measure.temperature(hour.temperature, unit: preferences.temperature)) \(Measure.percent(hour.precipitationProbability))"))
+                            .frame(width: 58, height: selected ? 132 : 112, alignment: .top)
+                            .padding(.top, 8)
+                            .background(alignment: .bottom) {
+                                let chance = shownChance(hour, bundle: bundle)
+                                if let weight = RainSignal.weight(probability: chance, amount: chance == nil ? hour.precipitation : nil), weight > 0 {
+                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                        .fill(RainInk.color(probability: weight * 100, scheme: scheme).opacity(0.22 + 0.5 * weight))
+                                        .frame(height: 34 + 78 * weight)
+                                }
+                            }
+                            .background(selected ? Palette.surface.opacity(0.55) : Color.clear, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                         }
+                        .buttonStyle(PressStyle())
+                        .accessibilityLabel(Text(verbatim: "\(Clock.hour(hour.time, zone: place.timeZone)) \(WeatherCode.label(code: hour.code)) \(Measure.temperature(hour.temperature, unit: preferences.temperature)) \(Measure.percent(shownChance(hour, bundle: bundle)))"))
                     }
                 }
-                SourceStamp(source: "Open-Meteo", moment: Freshness.phrase(from: bundle.fetchedAt))
             }
         }
+    }
+
+    private func daylight(_ time: Date, days: [DayPoint], zone: TimeZone) -> Bool? {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        guard let day = days.first(where: { calendar.isDate($0.time, inSameDayAs: time) }),
+              let sunrise = day.sunrise, let sunset = day.sunset else { return nil }
+        return time >= sunrise && time < sunset
     }
 
     private func charts(_ bundle: ForecastBundle, place: Place) -> some View {
         let hours = Array(bundle.hourly.prefix(48))
         let temperature = ChartSeries.segments(times: hours.map(\.time), values: hours.map(\.temperature))
-        let probability = ChartSeries.segments(times: hours.map(\.time), values: hours.map(\.precipitationProbability))
-        return VStack(spacing: 16) {
-            Card {
+        let rain = rainChart(bundle)
+        return VStack(alignment: .leading, spacing: 22) {
+            Text("気温と雨の流れ")
+                .font(.title3.weight(.medium))
+            if !temperature.isEmpty {
                 LineChartCard(title: "気温", unit: "°C", segments: temperature, color: Palette.chart1, zone: place.timeZone)
             }
-            Card {
-                LineChartCard(title: "降水確率", unit: "%", segments: probability, color: Palette.chart2, zone: place.timeZone)
+            switch rain {
+            case .ready(let segments, let note):
+                LineChartCard(title: "降水確率", unit: "%", segments: segments, color: RainInk.color(probability: 80, scheme: scheme), zone: place.timeZone, yDomain: 0...100, filled: true)
+                if let note {
+                    Text(note)
+                        .font(.footnote)
+                        .foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            case .waiting:
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("降水確率")
+                        .font(.title3.weight(.medium))
+                    ProgressView("降水確率を取得しています")
+                }
+            case .unavailable(let message, let amount):
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !amount.isEmpty {
+                    LineChartCard(title: "降水量", unit: "mm", segments: amount, color: RainInk.color(probability: 80, scheme: scheme), zone: place.timeZone, filled: true)
+                }
             }
         }
     }
 
-    private func daily(_ bundle: ForecastBundle, place: Place) -> some View {
-        Card {
-            VStack(alignment: .leading, spacing: 4) {
-                SectionTitle(title: String(format: String(localized: "%lld日先まで"), bundle.daily.count))
-                ForEach(bundle.daily) { day in
-                    HStack(spacing: 12) {
-                        Text(Clock.day(day.time, zone: place.timeZone))
-                            .frame(width: 108, alignment: .leading)
-                        Image(systemName: WeatherCode.symbol(code: day.code, isDay: true))
-                            .frame(width: 24)
-                            .accessibilityHidden(true)
-                        Text(verbatim: Measure.percent(day.precipitationProbability))
-                            .frame(width: 48, alignment: .trailing)
-                            .monospacedDigit()
-                        Text(verbatim: Measure.temperature(day.minimum, unit: preferences.temperature))
-                            .frame(width: 64, alignment: .trailing)
-                            .monospacedDigit()
-                        Text(verbatim: Measure.temperature(day.maximum, unit: preferences.temperature))
-                            .frame(width: 64, alignment: .trailing)
-                            .monospacedDigit()
-                    }
-                    .font(.subheadline)
-                    .foregroundStyle(Palette.text)
-                    .frame(minHeight: 44)
-                    .accessibilityElement(children: .combine)
-                }
-                SourceStamp(source: modelName(bundle.modelID), moment: Freshness.phrase(from: bundle.fetchedAt))
+    private enum RainChart {
+        case ready([ChartSeries.Segment], String?)
+        case waiting
+        case unavailable(String, [ChartSeries.Segment])
+    }
+
+    private func rainChart(_ bundle: ForecastBundle) -> RainChart {
+        let ownHours = Array(bundle.hourly.prefix(48))
+        let own = ChartSeries.segments(times: ownHours.map(\.time), values: ownHours.map(\.precipitationProbability))
+        if !own.isEmpty { return .ready(own, nil) }
+        if let extra = model.chance.value {
+            let extraHours = Array(extra.hourly.prefix(48))
+            let segments = ChartSeries.segments(times: extraHours.map(\.time), values: extraHours.map(\.precipitationProbability))
+            if !segments.isEmpty {
+                return .ready(segments, String(localized: "\(modelName(extra.modelID)) の降水確率です。いまの予報モデルには、時間別の降水確率が含まれていません。"))
             }
         }
+        if case .loading = model.chance { return .waiting }
+        let amount = ChartSeries.segments(times: ownHours.map(\.time), values: ownHours.map(\.precipitation))
+        return .unavailable(String(localized: "この予報モデルには、時間別の降水確率が含まれていません。"), amount)
+    }
+
+    private func usesOtherChance(_ bundle: ForecastBundle) -> Bool {
+        !bundle.hourly.contains { $0.precipitationProbability != nil } && model.chance.value != nil
+    }
+
+    private func shownChance(_ hour: HourPoint, bundle: ForecastBundle) -> Double? {
+        if let own = hour.precipitationProbability { return own }
+        guard usesOtherChance(bundle), let extra = model.chance.value else { return nil }
+        return ChanceMatch.probability(at: hour.time, hours: extra.hourly)
+    }
+
+    private func shownDailyChance(_ day: DayPoint, place: Place, bundle: ForecastBundle) -> Double? {
+        if let own = day.precipitationProbability { return own }
+        guard usesOtherChance(bundle), let extra = model.chance.value else { return nil }
+        return ChanceMatch.dailyMaximum(on: day.time, zone: place.timeZone, days: extra.daily, hours: extra.hourly)
+    }
+
+    private func daily(_ bundle: ForecastBundle, place: Place) -> some View {
+        let lows = bundle.daily.compactMap(\.minimum)
+        let highs = bundle.daily.compactMap(\.maximum)
+        let domain: ClosedRange<Double>? = {
+            guard let lo = lows.min(), let hi = highs.max() else { return nil }
+            let pad = max((hi - lo) * 0.06, 0.6)
+            return (lo - pad)...(hi + pad)
+        }()
+        return VStack(alignment: .leading, spacing: 4) {
+            Text("この先")
+                .font(.title3.weight(.medium))
+                .padding(.bottom, 8)
+            ForEach(bundle.daily) { day in
+                dayRow(day, place: place, domain: domain, bundle: bundle)
+            }
+        }
+    }
+
+    private func dayRow(_ day: DayPoint, place: Place, domain: ClosedRange<Double>?, bundle: ForecastBundle) -> some View {
+        let zone = place.timeZone
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        let title = calendar.isDateInToday(day.time) ? String(localized: "今日") : Clock.weekday(day.time, zone: zone)
+        return HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Palette.text)
+                Text(Clock.monthDay(day.time, zone: zone))
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondary)
+            }
+            .frame(width: 52, alignment: .leading)
+            WeatherMedallion(code: day.code, isDay: true, diameter: 34)
+            VStack(alignment: .leading, spacing: 4) {
+                if day.minimum != nil, day.maximum != nil {
+                    TemperatureScale(low: day.minimum, high: day.maximum, domain: domain)
+                        .frame(height: 12)
+                }
+                HStack(spacing: 8) {
+                    Text(verbatim: Measure.temperature(day.minimum, unit: preferences.temperature))
+                        .foregroundStyle(TemperatureInk.color(day.minimum, scheme: scheme))
+                    Spacer(minLength: 4)
+                    if let probability = shownDailyChance(day, place: place, bundle: bundle) {
+                        Label(Measure.percent(probability), systemImage: "drop.fill")
+                            .labelStyle(.titleAndIcon)
+                            .foregroundStyle(RainInk.color(probability: probability, scheme: scheme))
+                    }
+                    Spacer(minLength: 4)
+                    Text(verbatim: Measure.temperature(day.maximum, unit: preferences.temperature))
+                        .foregroundStyle(TemperatureInk.color(day.maximum, scheme: scheme))
+                }
+                .font(.caption.weight(.medium).monospacedDigit())
+            }
+        }
+        .frame(minHeight: 52)
+        .accessibilityElement(children: .combine)
     }
 
     private func details(_ bundle: ForecastBundle, place: Place) -> some View {
         let today = bundle.daily.first
-        let columns = [GridItem(.adaptive(minimum: 150), spacing: 12)]
-        return Card {
-            VStack(alignment: .leading, spacing: 12) {
-                SectionTitle(title: "要素")
-                LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
-                    MetricTile(title: "湿度", value: Measure.percent(bundle.humidity), caption: "モデル推計")
-                    MetricTile(title: "露点", value: Measure.temperature(bundle.dewPointNow, unit: preferences.temperature), caption: "直近の時別")
-                    MetricTile(title: "海面気圧", value: Measure.hectopascals(bundle.pressureMSL), caption: "hPa")
-                    MetricTile(title: "地上気圧", value: Measure.hectopascals(bundle.surfacePressure), caption: "hPa")
-                    MetricTile(title: "風", value: "\(JMAWind.label(degrees: bundle.windDirection)) \(Measure.wind(bundle.windSpeed, unit: preferences.wind))", caption: "10 m")
-                    MetricTile(title: "突風", value: Measure.wind(bundle.gust, unit: preferences.wind), caption: "モデル推計")
-                    MetricTile(title: "視程", value: Measure.visibility(bundle.visibilityNow), caption: "直近の時別")
-                    MetricTile(title: "UV", value: Measure.number(bundle.uvNow, digits: 1), caption: "指数")
-                    MetricTile(title: "日の出", value: Clock.dateTime(today?.sunrise, zone: place.timeZone), caption: "")
-                    MetricTile(title: "日の入", value: Clock.dateTime(today?.sunset, zone: place.timeZone), caption: "")
-                    MetricTile(title: "積雪深", value: Measure.metersDepth(bundle.snowDepthNow), caption: "Open-Meteoはm")
-                    MetricTile(title: "降水量", value: Measure.millimeters(bundle.precipitation), caption: "現在値")
-                }
-                SourceStamp(source: "Open-Meteo", moment: Freshness.phrase(from: bundle.fetchedAt))
+        return VStack(alignment: .leading, spacing: 18) {
+            Text("もう少し詳しく")
+                .font(.title3.weight(.medium))
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)], alignment: .leading, spacing: 16) {
+                quiet("湿度", Measure.percent(bundle.humidity), symbol: "humidity", tint: RainInk.color(probability: bundle.humidity ?? 0, scheme: scheme), fraction: bundle.humidity.map { $0 / 100 })
+                quiet("露点", Measure.temperature(bundle.dewPointNow, unit: preferences.temperature), symbol: "thermometer.medium", tint: TemperatureInk.color(bundle.dewPointNow, scheme: scheme))
+                windQuiet(bundle)
+                quiet("突風", Measure.wind(bundle.gust, unit: preferences.wind), symbol: "wind", tint: Palette.accent)
+                quiet("海面気圧", Measure.hectopascals(bundle.pressureMSL), symbol: "gauge.with.dots.needle.67percent", tint: Palette.navy)
+                quiet("地上気圧", Measure.hectopascals(bundle.surfacePressure), symbol: "barometer", tint: Palette.navy)
+                quiet("視程", Measure.visibility(bundle.visibilityNow), symbol: "eye", tint: Palette.accent)
+                quiet("UV", Measure.number(bundle.uvNow, digits: 1), symbol: "sun.max", tint: UVInk.color(bundle.uvNow) ?? Palette.solar, fraction: bundle.uvNow.map { min($0 / 11, 1) })
+                quiet("日の出", Clock.dateTime(today?.sunrise, zone: place.timeZone), symbol: "sunrise", tint: Color(red: 0.86, green: 0.55, blue: 0.28))
+                quiet("日の入", Clock.dateTime(today?.sunset, zone: place.timeZone), symbol: "sunset", tint: Color(red: 0.55, green: 0.40, blue: 0.62))
+                quiet("降水量", Measure.millimeters(bundle.precipitation), symbol: "drop.fill", tint: RainInk.color(probability: 60, scheme: scheme))
+                quiet("積雪深", Measure.metersDepth(bundle.snowDepthNow), symbol: "snowflake", tint: ConditionInk.color(code: 73, scheme: scheme))
             }
         }
     }
 
-    private func bikeMetrics(_ bundle: ForecastBundle) -> some View {
-        Card {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12)], spacing: 12) {
-                MetricTile(title: "降水確率", value: Measure.percent(bundle.hourly.first?.precipitationProbability), caption: "直近")
-                MetricTile(title: "突風", value: Measure.wind(bundle.gust, unit: preferences.wind), caption: "モデル推計")
-                MetricTile(title: "体感", value: Measure.temperature(bundle.apparent, unit: preferences.temperature), caption: "モデル推計")
-                MetricTile(title: "視程", value: Measure.visibility(bundle.visibilityNow), caption: "直近の時別")
+    private func quiet(_ title: String, _ value: String, symbol: String? = nil, tint: Color = Palette.accent, fraction: Double? = nil) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.subheadline)
+                    .foregroundStyle(tint)
+                    .frame(width: 32, height: 32)
+                    .background(tint.opacity(scheme == .dark ? 0.22 : 0.14), in: Circle())
+                    .accessibilityHidden(true)
             }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondary)
+                Text(verbatim: value)
+                    .font(.body.monospacedDigit())
+                    .foregroundStyle(Palette.text)
+                    .minimumScaleFactor(0.7)
+                    .lineLimit(2)
+                if let fraction, fraction.isFinite {
+                    let amount = min(max(fraction, 0), 1)
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Palette.secondary.opacity(0.16))
+                            Capsule().fill(tint).frame(width: geo.size.width * amount)
+                        }
+                    }
+                    .frame(height: 4)
+                    .accessibilityHidden(true)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func windQuiet(_ bundle: ForecastBundle) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: bundle.windDirection == nil ? "wind" : "location.north.fill")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(Palette.accent)
+                .rotationEffect(.degrees(bundle.windDirection ?? 0))
+                .frame(width: 32, height: 32)
+                .background(Palette.accent.opacity(scheme == .dark ? 0.22 : 0.14), in: Circle())
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("風")
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondary)
+                Text(verbatim: "\(JMAWind.label(degrees: bundle.windDirection)) \(Measure.wind(bundle.windSpeed, unit: preferences.wind))")
+                    .font(.body.monospacedDigit())
+                    .foregroundStyle(Palette.text)
+                    .minimumScaleFactor(0.7)
+                    .lineLimit(2)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func bikeMetrics(_ bundle: ForecastBundle) -> some View {
+        HStack(spacing: 16) {
+            quiet("降水", Measure.percent(bundle.hourly.first?.precipitationProbability))
+            quiet("突風", Measure.wind(bundle.gust, unit: preferences.wind))
+            quiet("体感", Measure.temperature(bundle.apparent, unit: preferences.temperature))
+            quiet("視程", Measure.visibility(bundle.visibilityNow))
         }
     }
 
     @ViewBuilder
     private var airCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 12) {
-                SectionTitle(title: "空気質")
-                switch model.air {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("空気")
+                .font(.title3.weight(.medium))
+            switch model.air {
                 case .idle, .loading:
                     Text("取得しています").font(.subheadline).foregroundStyle(Palette.secondary)
                 case .failed(let message, let stale):
@@ -400,18 +655,28 @@ struct WeatherScreen: View {
                     if let stale { airBody(stale) }
                 case .loaded(let reading, _, _):
                     airBody(reading)
-                }
             }
         }
     }
 
     private func airBody(_ reading: AirReading) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12)], spacing: 12) {
-                MetricTile(title: "PM2.5", value: Measure.number(reading.pm25, digits: 1) + " µg/m³", caption: "")
-                MetricTile(title: "PM10", value: Measure.number(reading.pm10, digits: 1) + " µg/m³", caption: "")
-                MetricTile(title: "US AQI", value: Measure.number(reading.usAQI, digits: 0), caption: USAirQuality.category(reading.usAQI) ?? "")
-                MetricTile(title: "European AQI", value: Measure.number(reading.europeanAQI, digits: 0), caption: "ヨーロッパ指標")
+        VStack(alignment: .leading, spacing: 14) {
+            if let tint = AirInk.us(reading.usAQI), let name = USAirQuality.category(reading.usAQI) {
+                HStack(spacing: 8) {
+                    Circle().fill(tint).frame(width: 12, height: 12)
+                    Text(verbatim: "\(Measure.number(reading.usAQI, digits: 0))  \(name)")
+                        .font(.title3.weight(.medium))
+                        .foregroundStyle(Palette.text)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(tint.opacity(0.16), in: Capsule())
+                .accessibilityElement(children: .combine)
+            }
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 16) {
+                quiet("PM2.5", Measure.number(reading.pm25, digits: 1), symbol: "aqi.medium", tint: Palette.accent)
+                quiet("PM10", Measure.number(reading.pm10, digits: 1), symbol: "aqi.low", tint: Palette.accent)
+                quiet("European AQI", Measure.number(reading.europeanAQI, digits: 0), symbol: "leaf", tint: Palette.accent)
             }
             if reading.pollen.isEmpty {
                 Text("花粉の値はこの地点の応答に含まれていません。数値は作りません。")
@@ -420,6 +685,20 @@ struct WeatherScreen: View {
             }
             SourceStamp(source: "Open-Meteo Air Quality", moment: Freshness.phrase(from: reading.fetchedAt))
         }
+    }
+
+    private func outlook(_ bundle: ForecastBundle) -> String? {
+        let tomorrow = bundle.daily.dropFirst().first?.maximum
+        if let shift = WeatherInsight.shift(todayHigh: bundle.daily.first?.maximum, tomorrowHigh: tomorrow) {
+            return shift
+        }
+        return WeatherInsight.windLater(current: bundle.windSpeed, upcoming: bundle.hourly.prefix(12).map(\.windSpeed))
+    }
+
+    private func heroCaption(_ bundle: ForecastBundle, place: Place) -> String {
+        let moment = Clock.clock(bundle.currentTime, zone: place.timeZone)
+        if moment == Measure.missing { return String(localized: "モデル推計") }
+        return String(localized: "\(moment) の推計")
     }
 
     private func modelName(_ id: String?) -> String {

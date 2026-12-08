@@ -85,6 +85,8 @@ final class LogicTests: XCTestCase {
         XCTAssertEqual(stats.mae!, 1, accuracy: 0.0001)
         XCTAssertEqual(stats.bias!, -1.0 / 3.0, accuracy: 0.0001)
         XCTAssertEqual(stats.missingRate!, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(stats.rmse!, (5.0 / 3.0).squareRoot(), accuracy: 0.0001)
+        XCTAssertEqual(stats.maxAbsolute!, 2, accuracy: 0.0001)
         let empty = Stats.errors([])
         XCTAssertNil(empty.mae)
         XCTAssertNil(empty.bias)
@@ -249,6 +251,101 @@ final class LogicTests: XCTestCase {
         }
         let calls = await transport.calls
         XCTAssertEqual(calls, 1)
+    }
+
+    func testJMAProbabilityStaysMissingUntilAnotherModelProvidesIt() throws {
+        let json = """
+        {"utc_offset_seconds":32400,"timezone":"Asia/Tokyo","hourly":{"time":["2026-12-08T21:00","2026-12-08T22:00"],"precipitation_probability":[null,null],"precipitation":[1.2,0]},"daily":{"time":["2026-12-08"],"precipitation_probability_max":[null]}}
+        """.data(using: .utf8)!
+        let bundle = try XCTUnwrap(OpenMeteo.parseForecast(json, fetchedAt: Date(), modelID: "jma_seamless"))
+        XCTAssertNil(bundle.hourly[0].precipitationProbability)
+        XCTAssertEqual(bundle.hourly[0].precipitation, 1.2)
+        XCTAssertNil(bundle.daily[0].precipitationProbability)
+
+        let other = """
+        {"utc_offset_seconds":32400,"timezone":"Asia/Tokyo","hourly":{"time":["2026-12-08T21:00","2026-12-08T22:00"],"precipitation_probability":[80,0]},"daily":{"time":["2026-12-08"],"precipitation_probability_max":[80]}}
+        """.data(using: .utf8)!
+        let chance = try XCTUnwrap(OpenMeteo.parseForecast(other, fetchedAt: Date(), modelID: "ecmwf_ifs025"))
+        XCTAssertEqual(ChanceMatch.probability(at: bundle.hourly[0].time, hours: chance.hourly), 80)
+        XCTAssertEqual(ChanceMatch.dailyMaximum(on: bundle.daily[0].time, zone: TimeZone(secondsFromGMT: 9 * 3600)!, days: chance.daily, hours: chance.hourly), 80)
+        let url = try XCTUnwrap(OpenMeteo.probabilityURL(latitude: 35.681, longitude: 139.767, days: 15))
+        XCTAssertTrue(url.absoluteString.contains("models=ecmwf_ifs025"))
+        XCTAssertTrue(url.absoluteString.contains("precipitation_probability"))
+        XCTAssertFalse(url.absoluteString.contains("jma_seamless"))
+    }
+
+    func testSpreadDoesNotCallAgreementSkill() {
+        let hour = Date(timeIntervalSince1970: 1_700_000_000)
+        let tight = [
+            ComparisonSeries(id: "a", points: [ComparisonPoint(time: hour, value: 10)]),
+            ComparisonSeries(id: "b", points: [ComparisonPoint(time: hour, value: 10.2)])
+        ]
+        let wide = [
+            ComparisonSeries(id: "a", points: [ComparisonPoint(time: hour, value: 10)]),
+            ComparisonSeries(id: "b", points: [ComparisonPoint(time: hour, value: 14)])
+        ]
+        let close = ForecastSpread.sentence(ForecastSpread.summarize(tight), metric: .temperature)
+        let open = ForecastSpread.sentence(ForecastSpread.summarize(wide), metric: .temperature)
+        XCTAssertTrue(close?.contains("当たるという意味ではありません") == true)
+        XCTAssertTrue(open?.contains("当たらないという意味ではありません") == true)
+        XCTAssertNil(ForecastSpread.sentence(ForecastSpread.summarize([]), metric: .temperature))
+        XCTAssertEqual(WeatherInsight.shift(todayHigh: 10, tomorrowHigh: 14), "明日の最高は、今日より4.0℃高くなりそうです。")
+        XCTAssertNil(WeatherInsight.shift(todayHigh: nil, tomorrowHigh: 14))
+        XCTAssertNil(WeatherInsight.windLater(current: 9, upcoming: [12, 12]))
+    }
+
+    func testEvolutionKeepsEarlierForecast() throws {
+        let json = """
+        {"utc_offset_seconds":32400,"hourly":{"time":["2026-12-09T15:00"],"temperature_2m":[10],"temperature_2m_previous_day1":[11],"temperature_2m_previous_day3":[14],"temperature_2m_previous_day7":[null]}}
+        """.data(using: .utf8)!
+        let bundle = try XCTUnwrap(OpenMeteo.parseEvolution(json, modelID: "jma_seamless", fetchedAt: Date()))
+        let valid = try XCTUnwrap(bundle.samples.first { $0.leadDays == 0 }?.valid)
+        XCTAssertEqual(bundle.samples.first { $0.leadDays == 3 }?.value, 14)
+        XCTAssertNil(bundle.samples.first { $0.leadDays == 7 }?.value)
+        XCTAssertEqual(EvolutionStory.temperature(latest: 10, earlier: 14, leadDays: 3, when: "明日15時"), "明日15時の気温は、3日前の予報より4.0℃低くなっています。")
+        let zone = TimeZone(secondsFromGMT: 9 * 3600)!
+        let now = valid.addingTimeInterval(-24 * 3600)
+        XCTAssertEqual(EvolutionStory.target(dayOffset: 1, zone: zone, samples: bundle.samples, now: now), valid)
+    }
+
+    func testRainSignalDoesNotTreatMissingAsDry() {
+        XCTAssertNil(RainSignal.weight(probability: nil, amount: nil))
+        XCTAssertEqual(RainSignal.weight(probability: 0, amount: nil) ?? -1, 0)
+        XCTAssertEqual(RainSignal.weight(probability: 40, amount: nil) ?? -1, 0.4, accuracy: 0.001)
+        XCTAssertGreaterThan(RainSignal.weight(probability: nil, amount: 1) ?? 0, 0)
+    }
+
+    func testInsightUsesOnlyKnownWeather() {
+        XCTAssertEqual(WeatherInsight.sentence(code: 63, temperature: 12, apparent: 11, wind: 3, overnightLow: 8, rainLater: false), "いまは雨です。")
+        XCTAssertEqual(WeatherInsight.sentence(code: 1, temperature: 20, apparent: 19, wind: 3, overnightLow: 16, rainLater: false), "今日は過ごしやすい陽気です。")
+        XCTAssertEqual(WeatherInsight.sentence(code: 1, temperature: 20, apparent: 19, wind: 3, overnightLow: 16, rainLater: true), "このあと、雨の可能性が高まっています。")
+        XCTAssertNil(WeatherInsight.sentence(code: nil, temperature: nil, apparent: nil, wind: nil, overnightLow: nil, rainLater: false))
+        XCTAssertFalse(WeatherInsight.rainLater([HourPoint(time: Date(), temperature: 10, apparent: nil, humidity: nil, dewPoint: nil, code: 1, precipitationProbability: 10, precipitation: 0, windSpeed: nil, windDirection: nil, gust: nil, pressureMSL: nil, surfacePressure: nil, visibility: nil, uvIndex: nil, snowDepth: nil, cloudCover: nil)]))
+    }
+
+    func testRadarFramesKeepObservationAndUseUTC() throws {
+        let past = """
+        [{"basetime":"20261208123500","validtime":"20261208123500","elements":["hrpns","hrpns_nd"]},
+         {"basetime":"20261208123000","validtime":"20261208123000","elements":["liden"]}]
+        """.data(using: .utf8)!
+        let ahead = """
+        [{"basetime":"20261208123500","validtime":"20261208124000","elements":["hrpns"]},
+         {"basetime":"20261208123500","validtime":"20261208123500","elements":["hrpns"]}]
+        """.data(using: .utf8)!
+        let frames = RadarParser.merge(observation: RadarParser.frames(from: past), forecast: RadarParser.frames(from: ahead))
+        XCTAssertEqual(frames.map(\.validtime), ["20261208123500", "20261208124000"])
+        XCTAssertFalse(frames[0].isForecast)
+        XCTAssertTrue(frames[1].isForecast)
+        XCTAssertEqual(frames[0].basetime, "20261208123500")
+        let utc = try XCTUnwrap(JMATime.parseUTCKey("20261208123500"))
+        let tokyo = try XCTUnwrap(JMATime.parseKey("20261208213500"))
+        XCTAssertEqual(utc, tokyo)
+        let tile = try XCTUnwrap(RadarTiles.tile(basetime: "20261208123500", validtime: "20261208124000", z: 8, x: 227, y: 100))
+        XCTAssertEqual(
+            tile.absoluteString,
+            "https://www.jma.go.jp/bosai/jmatile/data/nowc/20261208123500/none/20261208124000/surf/hrpns/8/227/100.png"
+        )
+        XCTAssertNil(RadarTiles.tile(basetime: "bad", validtime: "20261208124000", z: 8, x: 1, y: 1))
     }
 }
 

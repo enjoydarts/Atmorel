@@ -306,20 +306,36 @@ struct ComparisonPoint: Identifiable, Equatable, Sendable {
 struct ComparisonBundle: Equatable, Sendable {
     var metric: ComparisonMetric
     var series: [ComparisonSeries]
+    var missing: [String] = []
     var fetchedAt: Date
 }
 
 enum ComparisonMetric: String, CaseIterable, Identifiable, Sendable {
-    case temperature
-    case precipitation
-    case wind
+    case temperature, precipitation, probability, wind, gust, humidity, pressure, cloud, snow
     var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .temperature: return String(localized: "気温")
+        case .precipitation: return String(localized: "降水量")
+        case .probability: return String(localized: "降水確率")
+        case .wind: return String(localized: "風速")
+        case .gust: return String(localized: "最大瞬間風速")
+        case .humidity: return String(localized: "湿度")
+        case .pressure: return String(localized: "気圧")
+        case .cloud: return String(localized: "雲量")
+        case .snow: return String(localized: "降雪量")
+        }
+    }
 
     var unit: String {
         switch self {
         case .temperature: return "°C"
         case .precipitation: return "mm"
-        case .wind: return "m/s"
+        case .probability, .humidity, .cloud: return "%"
+        case .wind, .gust: return "m/s"
+        case .pressure: return "hPa"
+        case .snow: return "cm"
         }
     }
 
@@ -327,9 +343,122 @@ enum ComparisonMetric: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .temperature: return "temperature_2m"
         case .precipitation: return "precipitation"
+        case .probability: return "precipitation_probability"
         case .wind: return "wind_speed_10m"
+        case .gust: return "wind_gusts_10m"
+        case .humidity: return "relative_humidity_2m"
+        case .pressure: return "pressure_msl"
+        case .cloud: return "cloud_cover"
+        case .snow: return "snowfall"
         }
     }
+}
+
+enum ForecastModelName {
+    static func short(_ id: String) -> String {
+        switch id {
+        case "jma_msm": return "MSM"
+        case "jma_gsm": return "GSM"
+        case "jma_seamless": return "JMA"
+        case "ecmwf_ifs025": return "ECMWF"
+        case "gfs_seamless": return "GFS"
+        case "icon_global": return "ICON"
+        default: return id
+        }
+    }
+}
+
+enum ForecastSpread {
+    struct Summary: Equatable {
+        var comparableHours: Int
+        var meanRange: Double?
+        var widest: Double?
+    }
+
+    static func summarize(_ series: [ComparisonSeries]) -> Summary {
+        let times = Set(series.flatMap { $0.points.map(\.time) })
+        var ranges: [Double] = []
+        for time in times {
+            let values = series.compactMap { item in item.points.first { $0.time == time }?.value }.filter(\.isFinite)
+            guard values.count >= 2, let low = values.min(), let high = values.max() else { continue }
+            ranges.append(high - low)
+        }
+        guard !ranges.isEmpty else { return Summary(comparableHours: 0, meanRange: nil, widest: nil) }
+        let mean = ranges.reduce(0, +) / Double(ranges.count)
+        return Summary(comparableHours: ranges.count, meanRange: mean, widest: ranges.max())
+    }
+
+    /// Agreement among models is not forecast skill.
+    static func sentence(_ summary: Summary, metric: ComparisonMetric) -> String? {
+        guard let mean = summary.meanRange, mean.isFinite, summary.comparableHours > 0 else { return nil }
+        let close: Double
+        switch metric {
+        case .temperature, .wind, .gust: close = 1
+        case .precipitation, .snow: close = 0.4
+        case .probability, .humidity, .cloud: close = 10
+        case .pressure: close = 2
+        }
+        let amount = Measure.number(mean, digits: 1)
+        if mean < close {
+            return String(localized: "\(metric.title)は、モデルのあいだで近いです。近いことは、当たるという意味ではありません。")
+        }
+        return String(localized: "\(metric.title)は、モデルのあいだで平均\(amount)\(metric.unit)開いています。開いていることは、当たらないという意味ではありません。")
+    }
+}
+
+struct EvolutionSample: Equatable, Sendable, Identifiable {
+    var valid: Date
+    var leadDays: Int
+    var value: Double?
+    var id: String { "\(valid.timeIntervalSince1970)-\(leadDays)" }
+}
+
+struct EvolutionBundle: Equatable, Sendable, Identifiable {
+    var modelID: String
+    var samples: [EvolutionSample]
+    var fetchedAt: Date
+    var id: String { modelID }
+}
+
+enum EvolutionStory {
+    static let leads = [0, 1, 2, 3, 5, 7]
+
+    static func temperature(latest: Double?, earlier: Double?, leadDays: Int, when: String) -> String? {
+        guard let latest, let earlier, leadDays > 0, latest.isFinite, earlier.isFinite else { return nil }
+        let delta = latest - earlier
+        if abs(delta) < 1 {
+            return String(localized: "\(when)の気温は、\(leadDays)日前の予報から1℃未満です。")
+        }
+        let amount = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), abs(delta))
+        if delta < 0 {
+            return String(localized: "\(when)の気温は、\(leadDays)日前の予報より\(amount)℃低くなっています。")
+        }
+        return String(localized: "\(when)の気温は、\(leadDays)日前の予報より\(amount)℃高くなっています。")
+    }
+
+    static func target(dayOffset: Int, zone: TimeZone, samples: [EvolutionSample], now: Date = Date()) -> Date? {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        guard let start = calendar.date(byAdding: .day, value: dayOffset, to: calendar.startOfDay(for: now)),
+              let afternoon = calendar.date(bySettingHour: 15, minute: 0, second: 0, of: start) else { return nil }
+        let hours = Set(samples.filter { calendar.isDate($0.valid, inSameDayAs: start) }.map(\.valid))
+        return hours.min { abs($0.timeIntervalSince(afternoon)) < abs($1.timeIntervalSince(afternoon)) }
+    }
+}
+
+struct LeadScore: Equatable, Sendable, Identifiable {
+    var leadDays: Int
+    var stats: ErrorStats
+    var id: Int { leadDays }
+}
+
+struct VerificationReport: Equatable, Sendable {
+    var modelID: String
+    var stationName: String
+    var stationID: String
+    var start: Date?
+    var end: Date?
+    var leads: [LeadScore]
 }
 
 struct ErrorStats: Equatable, Sendable {
@@ -338,6 +467,8 @@ struct ErrorStats: Equatable, Sendable {
     var mae: Double?
     var bias: Double?
     var missingRate: Double?
+    var rmse: Double?
+    var maxAbsolute: Double?
 }
 
 struct PairSample: Equatable, Sendable {
@@ -530,16 +661,20 @@ enum Stats {
         let samples = pairs.count
         let used = paired.count
         guard used > 0 else {
-            return ErrorStats(sampleCount: samples, pairedCount: 0, mae: nil, bias: nil, missingRate: samples == 0 ? nil : 1)
+            return ErrorStats(sampleCount: samples, pairedCount: 0, mae: nil, bias: nil, missingRate: samples == 0 ? nil : 1, rmse: nil, maxAbsolute: nil)
         }
         let bias = paired.reduce(0) { $0 + ($1.0 - $1.1) } / Double(used)
         let mae = paired.reduce(0) { $0 + abs($1.0 - $1.1) } / Double(used)
+        let square = paired.reduce(0) { $0 + pow($1.0 - $1.1, 2) } / Double(used)
+        let maxAbsolute = paired.map { abs($0.0 - $0.1) }.max()
         return ErrorStats(
             sampleCount: samples,
             pairedCount: used,
             mae: mae,
             bias: bias,
-            missingRate: Double(samples - used) / Double(samples)
+            missingRate: Double(samples - used) / Double(samples),
+            rmse: square.squareRoot(),
+            maxAbsolute: maxAbsolute
         )
     }
 
@@ -602,6 +737,14 @@ enum JMATime {
     }
 
     static func parseKey(_ string: String) -> Date? {
+        stamp(string, zone: zone)
+    }
+
+    static func parseUTCKey(_ string: String) -> Date? {
+        stamp(string, zone: TimeZone(secondsFromGMT: 0)!)
+    }
+
+    private static func stamp(_ string: String, zone: TimeZone) -> Date? {
         let formatter = DateFormatter()
         formatter.calendar = Calendar(identifier: .gregorian)
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -761,6 +904,27 @@ enum ChartSeries {
         }
         if !current.isEmpty { result.append(Segment(id: index, points: current)) }
         return result
+    }
+}
+
+enum ChanceMatch {
+    static func probability(at time: Date, hours: [HourPoint], tolerance: TimeInterval = 90) -> Double? {
+        guard let nearest = hours.min(by: { abs($0.time.timeIntervalSince(time)) < abs($1.time.timeIntervalSince(time)) }) else { return nil }
+        guard abs(nearest.time.timeIntervalSince(time)) <= tolerance else { return nil }
+        return nearest.precipitationProbability
+    }
+
+    static func dailyMaximum(on day: Date, zone: TimeZone, days: [DayPoint], hours: [HourPoint]) -> Double? {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = zone
+        if let listed = days.first(where: { calendar.isDate($0.time, inSameDayAs: day) })?.precipitationProbability {
+            return listed
+        }
+        let values = hours.compactMap { hour -> Double? in
+            guard calendar.isDate(hour.time, inSameDayAs: day) else { return nil }
+            return hour.precipitationProbability
+        }
+        return values.max()
     }
 }
 

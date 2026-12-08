@@ -7,6 +7,7 @@ enum TTL {
     static let amedasHistory: TimeInterval = 6 * 60 * 60
     static let overview: TimeInterval = 15 * 60
     static let warning: TimeInterval = 5 * 60
+    static let radar: TimeInterval = 5 * 60
     static let catalog: TimeInterval = 7 * 24 * 60 * 60
 }
 
@@ -56,6 +57,18 @@ struct ForecastRepository: Sendable {
             throw HTTPFailure.invalidResponse
         }
         if let note { bundle.notes.append(note) }
+        return Remote(value: bundle, stale: payload.stale)
+    }
+
+    func precipitationProbability(place: Place, policy: NetworkPolicy) async throws -> Remote<ForecastBundle> {
+        guard let url = OpenMeteo.probabilityURL(latitude: place.latitude, longitude: place.longitude, days: 15) else {
+            throw HTTPFailure.invalidResponse
+        }
+        let payload = try await http.get(url: url, ttl: TTL.forecast, policy: policy)
+        guard let bundle = OpenMeteo.parseForecast(payload.data, fetchedAt: payload.fetchedAt, modelID: "ecmwf_ifs025"),
+              bundle.hourly.contains(where: { $0.precipitationProbability != nil }) else {
+            throw HTTPFailure.invalidResponse
+        }
         return Remote(value: bundle, stale: payload.stale)
     }
 }
@@ -205,37 +218,55 @@ struct ComparisonRepository: Sendable {
         }
         return Remote(value: bundle, stale: payload.stale)
     }
+
+    func evolution(place: Place, policy: NetworkPolicy) async throws -> Remote<[EvolutionBundle]> {
+        async let first = oneEvolution(place: place, model: "jma_seamless", policy: policy)
+        async let second = oneEvolution(place: place, model: "ecmwf_ifs025", policy: policy)
+        let bundles = await [first, second].compactMap { $0 }
+        guard !bundles.isEmpty else { throw HTTPFailure.invalidResponse }
+        return Remote(value: bundles.map(\.bundle), stale: bundles.contains { $0.stale })
+    }
+
+    private func oneEvolution(place: Place, model: String, policy: NetworkPolicy) async -> (bundle: EvolutionBundle, stale: Bool)? {
+        guard let url = OpenMeteo.evolutionURL(latitude: place.latitude, longitude: place.longitude, model: model) else { return nil }
+        guard let payload = try? await http.get(url: url, ttl: TTL.forecast, policy: policy),
+              let bundle = OpenMeteo.parseEvolution(payload.data, modelID: model, fetchedAt: payload.fetchedAt) else { return nil }
+        return (bundle, payload.stale)
+    }
 }
 
 struct AccuracyRepository: Sendable {
     let http: HTTPClient
     let observations: ObservationRepository
 
-    func load(place: Place, policy: NetworkPolicy) async throws -> AccuracyReport {
+    func load(place: Place, policy: NetworkPolicy) async throws -> VerificationReport {
         let stations = try await observations.stations(policy: policy)
         guard let station = Geo.nearest(stations, latitude: place.latitude, longitude: place.longitude, kind: .comprehensive, limit: 1).first else {
             throw HTTPFailure.invalidResponse
         }
-        guard let url = OpenMeteo.previousURL(latitude: station.station.latitude, longitude: station.station.longitude, model: "jma_seamless") else {
+        guard let url = OpenMeteo.verificationURL(latitude: station.station.latitude, longitude: station.station.longitude, model: "jma_seamless") else {
             throw HTTPFailure.invalidResponse
         }
         let payload = try await http.get(url: url, ttl: TTL.forecast, policy: policy)
-        guard let forecasts = OpenMeteo.parsePrevious(payload.data) else {
+        guard let columns = OpenMeteo.parseLeadColumns(payload.data) else {
             throw HTTPFailure.invalidResponse
         }
         let readings = try await observations.series(stationID: station.station.id, hours: 48, policy: policy)
         let latest = readings.map(\.time).max() ?? Date()
-        let pairs = Stats.pairObservations(forecasts: forecasts, readings: readings, now: latest)
-        let stats = Stats.errors(pairs)
-        let usedTimes = forecasts.filter { $0.time <= latest }.map(\.time)
-        return AccuracyReport(
+        let leads = columns.keys.sorted().map { lead in
+            let forecasts = columns[lead] ?? []
+            let pairs = Stats.pairObservations(forecasts: forecasts, readings: readings, now: latest)
+            return LeadScore(leadDays: lead, stats: Stats.errors(pairs))
+        }.filter { $0.stats.pairedCount > 0 }
+        guard !leads.isEmpty else { throw HTTPFailure.invalidResponse }
+        let used = columns.values.flatMap { $0.filter { $0.time <= latest }.map(\.time) }
+        return VerificationReport(
             modelID: "jma_seamless",
-            seriesName: "temperature_2m_previous_day1",
             stationName: station.station.name,
             stationID: station.station.id,
-            start: usedTimes.min(),
-            end: usedTimes.max(),
-            stats: stats
+            start: used.min(),
+            end: used.max(),
+            leads: leads
         )
     }
 }

@@ -18,8 +18,10 @@ Atmorel はデータを自前で予報しません。表示する値は、取得
   - 現在値、時間別、日別の要求セットは 200。日別 15 日、時間別 360 時間、タイムゾーン `Asia/Tokyo`。
   - 単位は °C、m/s、mm、hPa、視程 m、積雪深 m、降雪 cm。
   - `models=jma_seamless,ecmwf_ifs025,gfs_seamless` は、時間別キーにモデル接尾辞が付く。`jma_seamless` 単独は接尾辞なしで 15 日。
+  - `jma_seamless` の `precipitation_probability` は全時刻 null。同じ地点の `ecmwf_ifs025` と `gfs_seamless` には 0–100 の値がある。降水確率のグラフは、JMA に値がないときだけ ECMWF を出典付きで使う。
   - 空気質の `pm2_5`、`pm10`、`us_aqi`、`european_aqi` は値がある。花粉 6 項目は日本で null。
-  - 前日ランは `hourly=temperature_2m_previous_day1` を指定したときだけ、その系列が返る。
+  - 前日ランは `hourly=temperature_2m_previous_day1` を指定したときだけ、その系列が返る。`previous_dayN` は対象時刻の N×24 時間前の予報で、モデルの初期時刻ではない。
+  - 比較に使えたモデルは `jma_msm`、`jma_gsm`、`jma_seamless`、`ecmwf_ifs025`、`gfs_seamless`、`icon_global`。`icon_eu` と `icon_d2` は日本で 400。JMA の `wind_gusts_10m` と `precipitation_probability` は全時刻 null。
 
 User-Agent は `Atmorel/0.1 (iOS)` です。座標は小数第 3 位に丸めて送ります。
 
@@ -49,6 +51,8 @@ bosai の JSON は、気象庁サイト向けの配信であり、第三者向�
 | 構造化予報 | `forecast/{office}.json`（短期と週間の 2 要素） |
 | 官署・地域名 | `area.json`（58 官署。北海道は複数、鹿児島は 460100 と 460040、沖縄は 471000–474000） |
 | 警報 | `warning/{office}.json` |
+| 雨雲の時刻 | `jmatile/data/nowc/targetTimes_N1.json` と `targetTimes_N2.json`。時刻は UTC |
+| 雨雲タイル | `jmatile/data/nowc/{basetime}/none/{validtime}/surf/hrpns/{z}/{x}/{y}.png`。ズーム 4–10。`hrpns` だけ |
 
 確認して 404 だったもの: いくつかの概況コード（`014030`、`470000`、`460000`）、週間概況として試した複数 URL、警報コード定数ファイル、テロップ定数。これらは推測で埋めず、公式ページへのリンクにしています。`010000`、`460000`、`470000` は `area.json` にありません。
 
@@ -60,4 +64,4 @@ bosai の JSON は、気象庁サイト向けの配信であり、第三者向�
 
 ## このアプリが作らないもの
 
-独自の予報、警報文の書き換え、欠測の 0 埋め、未知の天気コードの言葉への置き換え、確認していないレーダータイル、です。
+独自の予報、警報文の書き換え、欠測の 0 埋め、未知の天気コードの言葉への置き換え、です。雨雲は確認した `hrpns` タイルだけを表示し、雷・衛星・短時間降水のタイルは使いません。

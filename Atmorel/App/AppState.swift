@@ -27,7 +27,11 @@ final class Preferences {
         bikeMode = defaults.bool(forKey: "bike")
         wifiOnly = defaults.bool(forKey: "wifi")
         saveSnapshots = defaults.bool(forKey: "snapshots")
-        locationMode = LocationMode(rawValue: defaults.string(forKey: "location.mode") ?? "") ?? .manual
+        if ProcessInfo.processInfo.arguments.contains("-uitest") {
+            locationMode = .manual
+        } else {
+            locationMode = LocationMode(rawValue: defaults.string(forKey: "location.mode") ?? "") ?? .manual
+        }
     }
 
     func forecastModel(for place: Place) -> String? {
@@ -78,8 +82,11 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
     var status: CLAuthorizationStatus
     var fix: CLLocation?
     var token = 0
+    var waiting = false
     var message: String?
     private var lastAccepted: Date?
+    private var manualRequest = false
+    private(set) var requestEpoch = 0
 
     override init() {
         status = manager.authorizationStatus
@@ -92,37 +99,51 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
 
     func requestAccess() {
         message = nil
-        if manager.authorizationStatus == .notDetermined {
-            manager.requestWhenInUseAuthorization()
-        } else {
-            refresh()
-        }
-    }
-
-    func refresh() {
+        waiting = true
+        manualRequest = true
+        requestEpoch += 1
+        manager.stopUpdatingLocation()
         switch manager.authorizationStatus {
+        case .notDetermined:
+            manager.requestWhenInUseAuthorization()
         case .authorizedWhenInUse, .authorizedAlways:
             manager.requestLocation()
         case .denied, .restricted:
-            message = String(localized: "位置情報はオフです。地点を検索してください。")
+            fail(String(localized: "位置情報はオフです。地点を検索してください。"))
         default:
             break
         }
     }
 
     func startModestUpdates() {
+        guard !waiting else { return }
         guard manager.authorizationStatus == .authorizedWhenInUse || manager.authorizationStatus == .authorizedAlways else { return }
         manager.startUpdatingLocation()
     }
 
     func stop() { manager.stopUpdatingLocation() }
 
+    func finishApply(token: Int, epoch: Int, gotCurrent: Bool) -> Bool {
+        guard token == self.token, epoch == requestEpoch else { return false }
+        waiting = false
+        let dismiss = manualRequest && gotCurrent
+        manualRequest = false
+        return dismiss
+    }
+
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
         Task { @MainActor in
             self.status = status
-            if status == .authorizedWhenInUse || status == .authorizedAlways {
-                self.refresh()
+            guard self.waiting else { return }
+            switch status {
+            case .authorizedWhenInUse, .authorizedAlways:
+                self.manager.stopUpdatingLocation()
+                self.manager.requestLocation()
+            case .denied, .restricted:
+                self.fail(String(localized: "位置情報はオフです。地点を検索してください。"))
+            default:
+                break
             }
         }
     }
@@ -134,17 +155,24 @@ final class LocationService: NSObject, CLLocationManagerDelegate {
 
     nonisolated func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         Task { @MainActor in
-            self.message = String(localized: "現在地を取得できませんでした。地点を検索してください。")
+            guard self.waiting else { return }
+            self.fail(String(localized: "現在地を取得できませんでした。地点を検索してください。"))
         }
     }
 
     private func accept(_ location: CLLocation) {
-        if let lastAccepted, let fix, Date().timeIntervalSince(lastAccepted) < 600, location.distance(from: fix) < 2000 {
-            return
-        }
+        let duplicate = lastAccepted.map { Date().timeIntervalSince($0) < 600 } == true
+            && fix.map { location.distance(from: $0) < 2000 } == true
         fix = location
-        lastAccepted = Date()
+        if duplicate && !manualRequest { return }
+        if !duplicate { lastAccepted = Date() }
         token += 1
+    }
+
+    private func fail(_ text: String) {
+        waiting = false
+        manualRequest = false
+        message = text
     }
 }
 
@@ -371,6 +399,7 @@ final class AppServices {
     let observations: ObservationRepository
     let overviews: OverviewRepository
     let warnings: WarningRepository
+    let radar: RadarRepository
     let comparison: ComparisonRepository
     let accuracy: AccuracyRepository
     let location: LocationService
@@ -385,6 +414,7 @@ final class AppServices {
         observations = ObservationRepository(http: http)
         overviews = OverviewRepository(http: http)
         warnings = WarningRepository(http: http)
+        radar = RadarRepository(http: http)
         comparison = ComparisonRepository(http: http)
         accuracy = AccuracyRepository(http: http, observations: observations)
         self.location = location

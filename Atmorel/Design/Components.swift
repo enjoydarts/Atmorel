@@ -31,13 +31,9 @@ struct Card<Content: View>: View {
 
     var body: some View {
         content
-            .padding(16)
+            .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(Palette.secondary.opacity(scheme == .dark ? 0.35 : 0.22), lineWidth: 1)
-            )
+            .background(Palette.surface.opacity(scheme == .dark ? 0.55 : 0.72), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
     }
 }
 
@@ -115,6 +111,7 @@ struct MetricTile: View {
     var title: String
     var value: String
     var caption: String
+    var valueColor: Color = Palette.text
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -123,7 +120,7 @@ struct MetricTile: View {
                 .foregroundStyle(Palette.secondary)
             Text(verbatim: value)
                 .font(.title3.weight(.semibold).monospacedDigit())
-                .foregroundStyle(Palette.text)
+                .foregroundStyle(valueColor)
                 .minimumScaleFactor(0.7)
                 .lineLimit(1)
             if !caption.isEmpty {
@@ -141,7 +138,7 @@ struct SectionTitle: View {
     var title: String
     var body: some View {
         Text(title)
-            .font(.headline)
+            .font(.title3.weight(.medium))
             .foregroundStyle(Palette.text)
             .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -155,6 +152,19 @@ struct Clock {
 
     static func hour(_ date: Date, zone: TimeZone) -> String {
         text(date, zone: zone, template: "jm")
+    }
+
+    static func clock(_ date: Date?, zone: TimeZone) -> String {
+        guard let date else { return Measure.missing }
+        return hour(date, zone: zone)
+    }
+
+    static func weekday(_ date: Date, zone: TimeZone) -> String {
+        text(date, zone: zone, template: "EEE")
+    }
+
+    static func monthDay(_ date: Date, zone: TimeZone) -> String {
+        text(date, zone: zone, template: "Md")
     }
 
     static func day(_ date: Date, zone: TimeZone) -> String {
@@ -176,7 +186,35 @@ struct LineChartCard: View {
     var segments: [ChartSeries.Segment]
     var color: Color
     var zone: TimeZone
+    var yDomain: ClosedRange<Double>? = nil
+    var filled: Bool = false
     @State private var selected: Date?
+
+    private var chart: some View {
+        Chart {
+            ForEach(segments) { segment in
+                ForEach(Array(segment.points.enumerated()), id: \.offset) { _, point in
+                    if filled {
+                        AreaMark(
+                            x: .value("時刻", point.date),
+                            y: .value(unit, point.value),
+                            series: .value("区間", segment.id)
+                        )
+                        .foregroundStyle(color.opacity(0.28))
+                        .interpolationMethod(.linear)
+                    }
+                    LineMark(
+                        x: .value("時刻", point.date),
+                        y: .value(unit, point.value),
+                        series: .value("区間", segment.id)
+                    )
+                    .foregroundStyle(color)
+                    .lineStyle(StrokeStyle(lineWidth: 2.5))
+                    .interpolationMethod(.linear)
+                }
+            }
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -190,18 +228,7 @@ struct LineChartCard: View {
                     .font(.caption)
                     .foregroundStyle(Palette.secondary)
             }
-            Chart {
-                ForEach(segments) { segment in
-                    ForEach(Array(segment.points.enumerated()), id: \.offset) { _, point in
-                        LineMark(
-                            x: .value("時刻", point.date),
-                            y: .value(unit, point.value)
-                        )
-                        .foregroundStyle(color)
-                        .interpolationMethod(.linear)
-                    }
-                }
-            }
+            chart
             .chartXAxis {
                 AxisMarks(values: .automatic(desiredCount: 4)) { value in
                     AxisGridLine()
@@ -215,6 +242,7 @@ struct LineChartCard: View {
             .chartYAxis {
                 AxisMarks(position: .leading)
             }
+            .modifier(ChartYDomain(domain: yDomain))
             .chartXSelection(value: $selected)
             .frame(height: 180)
             .accessibilityLabel(title)
@@ -232,18 +260,24 @@ struct LineChartCard: View {
     }
 }
 
+private struct ChartYDomain: ViewModifier {
+    var domain: ClosedRange<Double>?
+
+    func body(content: Content) -> some View {
+        if let domain {
+            content.chartYScale(domain: domain)
+        } else {
+            content
+        }
+    }
+}
+
 struct ModelChart: View {
     var title: String
     var unit: String
     var series: [ComparisonSeries]
     var zone: TimeZone
     @State private var selected: Date?
-
-    private let styles: [(Color, String, [CGFloat])] = [
-        (Palette.chart1, "実線", []),
-        (Palette.chart2, "破線", [5, 4]),
-        (Palette.chart3, "点線", [1.5, 3])
-    ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -253,8 +287,24 @@ struct ModelChart: View {
                 .foregroundStyle(Palette.text)
                 .fixedSize(horizontal: false, vertical: true)
             Chart {
-                ForEach(Array(series.enumerated()), id: \.element.id) { index, item in
-                    let style = styles[index % styles.count]
+                ForEach(envelope, id: \.time) { point in
+                    AreaMark(
+                        x: .value("時刻", point.time),
+                        yStart: .value("下限", point.low),
+                        yEnd: .value("上限", point.high)
+                    )
+                    .foregroundStyle(Palette.accent.opacity(0.16))
+                }
+                ForEach(envelope, id: \.time) { point in
+                    LineMark(
+                        x: .value("時刻", point.time),
+                        y: .value("中央値", point.middle),
+                        series: .value("モデル", "median")
+                    )
+                    .foregroundStyle(Palette.secondary)
+                    .lineStyle(StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+                }
+                ForEach(series) { item in
                     ForEach(item.points) { point in
                         if let value = point.value {
                             LineMark(
@@ -262,8 +312,8 @@ struct ModelChart: View {
                                 y: .value(unit, value),
                                 series: .value("モデル", item.id)
                             )
-                            .foregroundStyle(style.0)
-                            .lineStyle(StrokeStyle(lineWidth: 2, dash: style.1.isEmpty ? [] : style.2))
+                            .foregroundStyle(modelColor(item.id))
+                            .lineStyle(StrokeStyle(lineWidth: 2))
                         }
                     }
                 }
@@ -272,14 +322,25 @@ struct ModelChart: View {
             .chartLegend(.hidden)
             .frame(height: 200)
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(series.enumerated()), id: \.element.id) { index, item in
-                    let style = styles[index % styles.count]
+                if !envelope.isEmpty {
                     HStack(spacing: 8) {
                         RoundedRectangle(cornerRadius: 1)
-                            .fill(style.0)
+                            .fill(Palette.secondary)
                             .frame(width: 22, height: 3)
                             .accessibilityHidden(true)
-                        Text(verbatim: "\(label(item.id)) · \(style.1)")
+                        Text("中央値")
+                            .font(.caption)
+                            .foregroundStyle(Palette.secondary)
+                    }
+                    .frame(minHeight: 28, alignment: .leading)
+                }
+                ForEach(series) { item in
+                    HStack(spacing: 8) {
+                        RoundedRectangle(cornerRadius: 1)
+                            .fill(modelColor(item.id))
+                            .frame(width: 22, height: 3)
+                            .accessibilityHidden(true)
+                        Text(verbatim: ForecastModelName.short(item.id))
                             .font(.caption)
                             .foregroundStyle(Palette.text)
                     }
@@ -294,17 +355,32 @@ struct ModelChart: View {
         guard let selected else { return String(localized: "グラフを触ると同じ時刻の値を表示します") }
         let parts = series.map { item -> String in
             let value = item.points.min { abs($0.time.timeIntervalSince(selected)) < abs($1.time.timeIntervalSince(selected)) }?.value
-            return "\(label(item.id)) \(Measure.number(value, digits: 1))"
+            return "\(ForecastModelName.short(item.id)) \(Measure.number(value, digits: 1))"
         }
         return Clock.hour(selected, zone: zone) + "  " + parts.joined(separator: "  ")
     }
 
-    private func label(_ id: String) -> String {
+    private var envelope: [(time: Date, low: Double, high: Double, middle: Double)] {
+        let times = Set(series.flatMap { $0.points.map(\.time) })
+        return times.compactMap { time in
+            let values = series.compactMap { item in item.points.first { $0.time == time }?.value }.filter(\.isFinite).sorted()
+            guard values.count >= 2, let low = values.min(), let high = values.max() else { return nil }
+            let middle = values.count.isMultiple(of: 2)
+                ? (values[values.count / 2 - 1] + values[values.count / 2]) / 2
+                : values[values.count / 2]
+            return (time, low, high, middle)
+        }.sorted { $0.time < $1.time }
+    }
+
+    private func modelColor(_ id: String) -> Color {
         switch id {
-        case "jma_seamless": return "JMA"
-        case "ecmwf_ifs025": return "ECMWF"
-        case "gfs_seamless": return "GFS"
-        default: return id
+        case "jma_msm": return Palette.accent
+        case "jma_gsm": return Palette.navy
+        case "jma_seamless": return Palette.chart1
+        case "ecmwf_ifs025": return Palette.chart2
+        case "gfs_seamless": return Color(red: 0.72, green: 0.46, blue: 0.12)
+        case "icon_global": return Color(red: 0.45, green: 0.28, blue: 0.58)
+        default: return Palette.secondary
         }
     }
 }

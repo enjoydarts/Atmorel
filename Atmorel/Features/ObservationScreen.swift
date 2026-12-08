@@ -93,13 +93,18 @@ struct ObservationScreen: View {
     @Environment(AppServices.self) private var services
     @Environment(PlaceStore.self) private var places
     @Environment(Preferences.self) private var preferences
+    @Environment(\.colorScheme) private var scheme
     @State private var model = ObservationModel()
     @State private var camera: MapCameraPosition = .automatic
     var reloadToken: Int
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 28) {
+                Text("近くで測った値です。予報とは別です。")
+                    .font(.title3)
+                    .foregroundStyle(Palette.text)
+                    .fixedSize(horizontal: false, vertical: true)
                 if let message = model.message, model.stations.value == nil {
                     Card { EmptyState(title: "観測", message: message, symbol: "gauge.with.dots.needle.67percent") }
                 }
@@ -120,9 +125,11 @@ struct ObservationScreen: View {
                     Card { FailureNote(message: failure) { Task { await reload(true) } } }
                 }
             }
-            .padding(16)
+            .padding(.horizontal, 22)
+            .padding(.vertical, 16)
         }
-        .background(Palette.background)
+        .background(SkyBackground(code: nil, isDay: nil))
+        .toolbarBackground(.hidden, for: .navigationBar)
         .refreshable { await reload(true) }
         .task(id: "\(places.selected?.id.uuidString ?? "")-\(reloadToken)") { await reload(false) }
         .task(id: "\(model.selectedID ?? "")-\(model.range.rawValue)") {
@@ -148,8 +155,8 @@ struct ObservationScreen: View {
             }
         }
         .mapStyle(.standard(elevation: .flat))
-        .frame(height: 240)
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .frame(height: 280)
+        .clipShape(RoundedRectangle(cornerRadius: 28, style: .continuous))
         .accessibilityLabel(String(localized: "周辺の観測所"))
         .onAppear { frame(place, stations) }
     }
@@ -237,7 +244,18 @@ struct ObservationScreen: View {
     }
 
     private func valueTile(_ title: String, _ qualified: Qualified<Double>, suffix: String) -> some View {
-        MetricTile(title: title, value: Measure.number(shown(qualified), digits: 1) + suffix, caption: qualityCaption(qualified.quality))
+        MetricTile(title: title, value: Measure.number(shown(qualified), digits: 1) + suffix, caption: qualityCaption(qualified.quality), valueColor: tileColor(title, qualified))
+    }
+
+    private func tileColor(_ title: String, _ qualified: Qualified<Double>) -> Color {
+        let value = shown(qualified)
+        switch title {
+        case "気温": return TemperatureInk.color(value, scheme: scheme)
+        case "10分降水量", "1時間降水量", "24時間降水量":
+            guard let value else { return Palette.text }
+            return RainInk.color(probability: min(value * 10, 100), scheme: scheme)
+        default: return Palette.text
+        }
     }
 
     private func shown(_ qualified: Qualified<Double>) -> Double? {

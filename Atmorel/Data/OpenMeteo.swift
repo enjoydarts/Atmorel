@@ -18,7 +18,9 @@ enum OpenMeteo {
         "precipitation_probability_max", "wind_speed_10m_max", "wind_gusts_10m_max",
         "sunrise", "sunset", "uv_index_max"
     ]
-    static let comparisonModels = ["jma_seamless", "ecmwf_ifs025", "gfs_seamless"]
+    /// Models that returned hourly data for Tokyo on 2026-12-08. ICON EU and ICON D2 do not cover Japan.
+    static let comparisonModels = ["jma_msm", "jma_gsm", "jma_seamless", "ecmwf_ifs025", "gfs_seamless", "icon_global"]
+    static let evolutionModels = ["jma_seamless", "ecmwf_ifs025"]
 
     static func forecastURL(latitude: Double, longitude: Double, model: String?, days: Int) -> URL? {
         var items = baseItems(latitude: latitude, longitude: longitude)
@@ -27,6 +29,16 @@ enum OpenMeteo {
         items.append(URLQueryItem(name: "hourly", value: hourlyFields.joined(separator: ",")))
         items.append(URLQueryItem(name: "daily", value: dailyFields.joined(separator: ",")))
         if let model { items.append(URLQueryItem(name: "models", value: model)) }
+        return url(forecastRoot, items)
+    }
+
+    /// JMA seamless returns precipitation probability as null. ECMWF is a separate series and must stay labeled as ECMWF.
+    static func probabilityURL(latitude: Double, longitude: Double, days: Int) -> URL? {
+        var items = baseItems(latitude: latitude, longitude: longitude)
+        items.append(URLQueryItem(name: "forecast_days", value: String(max(1, min(days, 16)))))
+        items.append(URLQueryItem(name: "hourly", value: "precipitation_probability"))
+        items.append(URLQueryItem(name: "daily", value: "precipitation_probability_max"))
+        items.append(URLQueryItem(name: "models", value: "ecmwf_ifs025"))
         return url(forecastRoot, items)
     }
 
@@ -63,6 +75,27 @@ enum OpenMeteo {
         items.append(URLQueryItem(name: "hourly", value: metric.hourlyKey))
         items.append(URLQueryItem(name: "models", value: comparisonModels.joined(separator: ",")))
         return url(forecastRoot, items)
+    }
+
+    static func evolutionURL(latitude: Double, longitude: Double, model: String) -> URL? {
+        let keys = EvolutionStory.leads.map { lead in
+            lead == 0 ? "temperature_2m" : "temperature_2m_previous_day\(lead)"
+        }
+        var items = baseItems(latitude: latitude, longitude: longitude)
+        items.append(URLQueryItem(name: "forecast_days", value: "3"))
+        items.append(URLQueryItem(name: "hourly", value: keys.joined(separator: ",")))
+        items.append(URLQueryItem(name: "models", value: model))
+        return url(previousRoot, items)
+    }
+
+    static func verificationURL(latitude: Double, longitude: Double, model: String) -> URL? {
+        let keys = [1, 2, 3, 5, 7].map { "temperature_2m_previous_day\($0)" }
+        var items = baseItems(latitude: latitude, longitude: longitude)
+        items.append(URLQueryItem(name: "forecast_days", value: "1"))
+        items.append(URLQueryItem(name: "past_days", value: "2"))
+        items.append(URLQueryItem(name: "hourly", value: keys.joined(separator: ",")))
+        items.append(URLQueryItem(name: "models", value: model))
+        return url(previousRoot, items)
     }
 
     static func previousURL(latitude: Double, longitude: Double, model: String) -> URL? {
@@ -176,16 +209,60 @@ enum OpenMeteo {
         let offset = JSONValue.integer(root["utc_offset_seconds"]) ?? 0
         guard let hourly = root["hourly"] as? [String: Any] else { return nil }
         let times = (JSONValue.textArray(hourly["time"]) ?? []).compactMap { date($0, offset: offset) }
-        let series = comparisonModels.compactMap { model -> ComparisonSeries? in
+        var series: [ComparisonSeries] = []
+        var missing: [String] = []
+        for model in comparisonModels {
             let key = "\(metric.hourlyKey)_\(model)"
-            guard let column = JSONValue.numbers(hourly[key]) else { return nil }
+            guard let column = JSONValue.numbers(hourly[key]) else {
+                missing.append(model)
+                continue
+            }
             let points = times.enumerated().map { index, time in
                 ComparisonPoint(time: time, value: index < column.count ? column[index] : nil)
             }
-            return ComparisonSeries(id: model, points: points)
+            if points.contains(where: { $0.value != nil }) {
+                series.append(ComparisonSeries(id: model, points: points))
+            } else {
+                missing.append(model)
+            }
         }
         guard !series.isEmpty else { return nil }
-        return ComparisonBundle(metric: metric, series: series, fetchedAt: fetchedAt)
+        return ComparisonBundle(metric: metric, series: series, missing: missing, fetchedAt: fetchedAt)
+    }
+
+    static func parseEvolution(_ data: Data, modelID: String, fetchedAt: Date) -> EvolutionBundle? {
+        guard let root = JSONValue.object(data), root["reason"] == nil else { return nil }
+        let offset = JSONValue.integer(root["utc_offset_seconds"]) ?? 0
+        guard let hourly = root["hourly"] as? [String: Any] else { return nil }
+        let times = (JSONValue.textArray(hourly["time"]) ?? []).compactMap { date($0, offset: offset) }
+        var samples: [EvolutionSample] = []
+        for lead in EvolutionStory.leads {
+            let key = lead == 0 ? "temperature_2m" : "temperature_2m_previous_day\(lead)"
+            guard let column = JSONValue.numbers(hourly[key]) else { continue }
+            for (index, time) in times.enumerated() where index < column.count {
+                samples.append(EvolutionSample(valid: time, leadDays: lead, value: column[index]))
+            }
+        }
+        guard samples.contains(where: { $0.value != nil }) else { return nil }
+        return EvolutionBundle(modelID: modelID, samples: samples, fetchedAt: fetchedAt)
+    }
+
+    static func parseLeadColumns(_ data: Data) -> [Int: [TimedValue]]? {
+        guard let root = JSONValue.object(data), root["reason"] == nil else { return nil }
+        let offset = JSONValue.integer(root["utc_offset_seconds"]) ?? 0
+        guard let hourly = root["hourly"] as? [String: Any] else { return nil }
+        let times = JSONValue.textArray(hourly["time"]) ?? []
+        var columns: [Int: [TimedValue]] = [:]
+        for lead in [1, 2, 3, 5, 7] {
+            guard let column = JSONValue.numbers(hourly["temperature_2m_previous_day\(lead)"]) else { continue }
+            let count = min(times.count, column.count)
+            let values = (0..<count).compactMap { index -> TimedValue? in
+                guard let time = date(times[index], offset: offset) else { return nil }
+                return TimedValue(time: time, value: column[index])
+            }
+            if values.contains(where: { $0.value != nil }) { columns[lead] = values }
+        }
+        return columns.isEmpty ? nil : columns
     }
 
     static func parsePrevious(_ data: Data) -> [TimedValue]? {

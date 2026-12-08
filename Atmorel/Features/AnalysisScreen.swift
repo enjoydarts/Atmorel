@@ -1,3 +1,4 @@
+import Charts
 import SwiftUI
 
 enum ComparisonWindow: Int, CaseIterable, Identifiable {
@@ -19,11 +20,20 @@ enum ComparisonWindow: Int, CaseIterable, Identifiable {
 final class AnalysisModel {
     var metric: ComparisonMetric = .temperature
     var window: ComparisonWindow = .day
+    var hiddenModels: Set<String> = []
+    var evolutionDay = 1
     var comparison: LoadPhase<ComparisonBundle> = .idle
-    var accuracy: LoadPhase<AccuracyReport> = .idle
+    var evolution: LoadPhase<[EvolutionBundle]> = .idle
+    var accuracy: LoadPhase<VerificationReport> = .idle
 
     func load(place: Place?, services: AppServices, preferences: Preferences, reload: Bool) async {
         guard let place else { return }
+        async let comparisonJob: Void = loadComparison(place: place, services: services, preferences: preferences, reload: reload)
+        async let evolutionJob: Void = loadEvolution(place: place, services: services, preferences: preferences, reload: reload)
+        _ = await (comparisonJob, evolutionJob)
+    }
+
+    private func loadComparison(place: Place, services: AppServices, preferences: Preferences, reload: Bool) async {
         let policy = services.paths.policy(reload: reload, wifiOnly: preferences.wifiOnly)
         let previous = comparison.value
         if previous == nil { comparison = .loading }
@@ -34,6 +44,20 @@ final class AnalysisModel {
         } catch {
             let message = UserMessage.describe(error)
             if !message.isEmpty { comparison = .failed(message, stale: previous) }
+        }
+    }
+
+    private func loadEvolution(place: Place, services: AppServices, preferences: Preferences, reload: Bool) async {
+        let policy = services.paths.policy(reload: reload, wifiOnly: preferences.wifiOnly)
+        let previous = evolution.value
+        if previous == nil { evolution = .loading }
+        do {
+            let remote = try await services.comparison.evolution(place: place, policy: policy)
+            guard !Task.isCancelled else { return }
+            evolution = .loaded(remote.value, fetchedAt: Date(), stale: remote.stale)
+        } catch {
+            let message = UserMessage.describe(error)
+            if !message.isEmpty { evolution = .failed(message, stale: previous) }
         }
     }
 
@@ -48,14 +72,10 @@ final class AnalysisModel {
         do {
             let report = try await services.accuracy.load(place: place, policy: policy)
             guard !Task.isCancelled else { return }
-            if report.stats.pairedCount == 0 {
-                accuracy = .failed(String(localized: "同じ時刻で結べた実測がありません。数値は出していません。"), stale: nil)
-            } else {
-                accuracy = .loaded(report, fetchedAt: Date(), stale: false)
-            }
+            accuracy = .loaded(report, fetchedAt: Date(), stale: false)
         } catch {
             let message = UserMessage.describe(error)
-            accuracy = .failed(message.isEmpty ? String(localized: "過去予報の系列を確認できませんでした。") : message, stale: nil)
+            accuracy = .failed(message.isEmpty ? String(localized: "同じ時刻で結べた実測がありません。数値は出していません。") : message, stale: nil)
         }
     }
 }
@@ -69,123 +89,279 @@ struct AnalysisScreen: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                Card {
-                    VStack(alignment: .leading, spacing: 12) {
-                        SectionTitle(title: "モデル比較")
-                        Text("JMA、ECMWF、GFSを同じ時刻だけで比べます。欠けた時刻は補間しません。")
-                            .font(.subheadline)
-                            .foregroundStyle(Palette.secondary)
-                        Picker("指標", selection: $model.metric) {
-                            Text("気温").tag(ComparisonMetric.temperature)
-                            Text("降水").tag(ComparisonMetric.precipitation)
-                            Text("風").tag(ComparisonMetric.wind)
-                        }
-                        .pickerStyle(.segmented)
-                        Picker("期間", selection: $model.window) {
-                            ForEach(ComparisonWindow.allCases) { item in
-                                Text(item.title).tag(item)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        if let bundle = model.comparison.value {
-                            let limited = limited(bundle)
-                            ModelChart(title: model.metric.unit, unit: model.metric.unit, series: limited.series, zone: places.selected?.timeZone ?? .current)
-                            deltas(limited)
-                            SourceStamp(source: "Open-Meteo", moment: Freshness.phrase(from: bundle.fetchedAt))
-                        } else if case .loading = model.comparison {
-                            ProgressView()
-                        }
-                        if let message = model.comparison.failure {
-                            FailureNote(message: message) { Task { await reload(true) } }
-                        }
-                    }
-                }
+            VStack(alignment: .leading, spacing: 28) {
+                Text("予報の、その先。")
+                    .font(.title2)
+                    .foregroundStyle(Palette.text)
+                comparison
+                evolution
                 accuracy
             }
-            .padding(16)
+            .padding(.horizontal, 22)
+            .padding(.vertical, 16)
         }
-        .background(Palette.background)
+        .background(SkyBackground(code: nil, isDay: nil))
+        .toolbarBackground(.hidden, for: .navigationBar)
         .refreshable { await reload(true) }
-        .task(id: "\(places.selected?.id.uuidString ?? "")-\(model.metric.rawValue)-\(model.window.rawValue)-\(reloadToken)") {
+        .task(id: taskKey) {
             await model.load(place: places.selected, services: services, preferences: preferences, reload: false)
         }
     }
 
-    private func limited(_ bundle: ComparisonBundle) -> ComparisonBundle {
-        let end = Date().addingTimeInterval(TimeInterval(model.window.rawValue * 3600))
-        let start = Date().addingTimeInterval(-3600)
-        let series = bundle.series.map { item in
-            ComparisonSeries(id: item.id, points: item.points.filter { $0.time >= start && $0.time <= end })
-        }
-        return ComparisonBundle(metric: bundle.metric, series: series, fetchedAt: bundle.fetchedAt)
+    private var taskKey: String {
+        "\(places.selected?.id.uuidString ?? "")-\(model.metric.rawValue)-\(model.window.rawValue)-\(reloadToken)"
     }
 
-    private func deltas(_ bundle: ComparisonBundle) -> some View {
-        let reference = bundle.series.first { $0.id == "jma_seamless" }?.points ?? []
-        return VStack(alignment: .leading, spacing: 8) {
-            Text("JMAとの差（同じ時刻の平均）")
-                .font(.subheadline.weight(.semibold))
-            ForEach(bundle.series.filter { $0.id != "jma_seamless" }) { series in
-                let delta = Stats.meanDelta(reference: reference, other: series.points)
-                Text(verbatim: "\(seriesName(series.id))  \(delta.count)件  \(Measure.signed(delta.mean, digits: 2, suffix: " \(bundle.metric.unit)"))")
-                    .font(.subheadline.monospacedDigit())
+    private var comparison: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("モデルを重ねる")
+                .font(.title3.weight(.medium))
+            Text("同じ時刻の予報だけを重ねます。欠けた値は補いません。")
+                .font(.subheadline)
+                .foregroundStyle(Palette.secondary)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(ComparisonMetric.allCases) { metric in
+                        Button(metric.title) { model.metric = metric }
+                            .buttonStyle(.bordered)
+                            .tint(model.metric == metric ? Palette.accent : Palette.secondary)
+                            .frame(minHeight: 44)
+                    }
+                }
             }
-            if reference.isEmpty {
-                Text("JMAの系列がないため、差は計算していません。")
+            Picker("期間", selection: $model.window) {
+                ForEach(ComparisonWindow.allCases) { item in
+                    Text(item.title).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            if let bundle = model.comparison.value {
+                let shown = visible(bundle)
+                if let sentence = ForecastSpread.sentence(ForecastSpread.summarize(shown.series), metric: bundle.metric) {
+                    Text(sentence)
+                        .font(.body)
+                        .foregroundStyle(Palette.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                modelToggles(bundle)
+                if shown.series.isEmpty {
+                    Text("表示できるモデルがありません。")
+                        .font(.subheadline)
+                        .foregroundStyle(Palette.secondary)
+                } else {
+                    ModelChart(title: bundle.metric.title, unit: bundle.metric.unit, series: shown.series, zone: places.selected?.timeZone ?? .current)
+                }
+                if !bundle.missing.isEmpty {
+                    Text(verbatim: "値が無いモデル: \(bundle.missing.map(ForecastModelName.short).joined(separator: "、"))")
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                }
+                if let deltas = modelDeltas(shown) {
+                    Text(verbatim: deltas)
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                SourceStamp(source: "Open-Meteo · 予報値", moment: Freshness.phrase(from: bundle.fetchedAt))
+                Text("帯は同じ時刻の最小と最大、破線は中央値です。モデルの初期時刻は、この応答に含まれません。")
                     .font(.caption)
                     .foregroundStyle(Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if case .loading = model.comparison {
+                ProgressView("モデルを重ねています")
+            }
+            if let message = model.comparison.failure {
+                FailureNote(message: message) { Task { await reload(true) } }
             }
         }
+    }
+
+    private var evolution: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("予報の動き")
+                .font(.title3.weight(.medium))
+            Text("同じ時刻に対する予報が、何日前の計算からどう動いたかです。初期時刻は応答に含まれません。")
+                .font(.subheadline)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Picker("対象日", selection: $model.evolutionDay) {
+                Text("明日").tag(1)
+                Text("あさって").tag(2)
+            }
+            .pickerStyle(.segmented)
+            switch model.evolution {
+            case .idle, .loading:
+                ProgressView("過去の予報をたどっています")
+            case .failed(let message, let stale):
+                Text(message).font(.subheadline)
+                if let stale { evolutionBody(stale) }
+            case .loaded(let bundles, _, _):
+                evolutionBody(bundles)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func evolutionBody(_ bundles: [EvolutionBundle]) -> some View {
+        let zone = places.selected?.timeZone ?? .current
+        let samples = bundles.flatMap(\.samples)
+        if let valid = EvolutionStory.target(dayOffset: model.evolutionDay, zone: zone, samples: samples) {
+            let when = "\(model.evolutionDay == 1 ? String(localized: "明日") : String(localized: "あさって"))\(Clock.hour(valid, zone: zone))"
+            if let story = story(bundles, valid: valid, when: when) {
+                Text(story)
+                    .font(.body)
+                    .foregroundStyle(Palette.text)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Chart {
+                ForEach(bundles) { bundle in
+                    let points = bundle.samples.filter { $0.valid == valid && $0.value != nil }
+                    ForEach(points) { sample in
+                        if let value = sample.value {
+                            LineMark(
+                                x: .value("順", 7 - sample.leadDays),
+                                y: .value("°C", value),
+                                series: .value("モデル", bundle.modelID)
+                            )
+                            .foregroundStyle(bundle.modelID == "jma_seamless" ? Palette.chart1 : Palette.chart2)
+                            .symbol(.circle)
+                        }
+                    }
+                }
+            }
+            .chartXScale(domain: -0.6...7.6)
+            .chartXAxis {
+                AxisMarks(values: [0, 2, 4, 5, 6, 7]) { value in
+                    AxisGridLine()
+                    AxisValueLabel {
+                        if let position = value.as(Int.self) {
+                            let lead = 7 - position
+                            Text(lead == 0 ? "最新" : "\(lead)日前").font(.caption2)
+                        }
+                    }
+                }
+            }
+            .frame(height: 180)
+            .accessibilityLabel(String(localized: "予報の動き"))
+            HStack(spacing: 16) {
+                evolutionKey("JMA", Palette.chart1)
+                evolutionKey("ECMWF", Palette.chart2)
+            }
+            Text("左が、対象時刻からより前の予報です。降水確率の前日ランは、JMA では空でした。")
+                .font(.caption)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Text("この日の15時ごろの予報は、応答にありません。")
+                .font(.subheadline)
+                .foregroundStyle(Palette.secondary)
+        }
+    }
+
+    private func evolutionKey(_ name: String, _ color: Color) -> some View {
+        HStack(spacing: 6) {
+            Circle().fill(color).frame(width: 8, height: 8)
+            Text(verbatim: name).font(.caption).foregroundStyle(Palette.secondary)
+        }
+    }
+
+    private func story(_ bundles: [EvolutionBundle], valid: Date, when: String) -> String? {
+        let preferred = bundles.first { $0.modelID == "jma_seamless" } ?? bundles.first
+        guard let bundle = preferred else { return nil }
+        let atValid = bundle.samples.filter { $0.valid == valid }
+        let latest = atValid.first { $0.leadDays == 0 }?.value
+        let earlier = EvolutionStory.leads.filter { $0 > 0 }.reversed().compactMap { lead -> (Int, Double)? in
+            guard let value = atValid.first(where: { $0.leadDays == lead })?.value else { return nil }
+            return (lead, value)
+        }.first
+        guard let earlier else { return nil }
+        return EvolutionStory.temperature(latest: latest, earlier: earlier.1, leadDays: earlier.0, when: when)
     }
 
     private var accuracy: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 12) {
-                SectionTitle(title: "過去予報と実測")
-                Text("Open-Meteoの previous_day1 と、最寄りの総合観測所の気温だけを同じ時刻で結びます。現在ランの過去時刻は使いません。")
-                    .font(.subheadline)
+        VStack(alignment: .leading, spacing: 14) {
+            Text("答え合わせ")
+                .font(.title3.weight(.medium))
+            Text("対象時刻の1〜7日前に出ていた気温と、最寄りのアメダスを同じ時刻で結びます。再解析は使いません。")
+                .font(.subheadline)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("アメダスと答え合わせる") {
+                Task { await model.verify(place: places.selected, services: services, preferences: preferences) }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Palette.accent)
+            .frame(minHeight: 44)
+            switch model.accuracy {
+            case .idle:
+                EmptyView()
+            case .loading:
+                ProgressView("観測と過去予報を揃えています")
+            case .failed(let message, _):
+                Text(message).font(.subheadline).foregroundStyle(Palette.text)
+            case .loaded(let report, _, _):
+                Text(verbatim: "\(report.stationName)（\(report.stationID)） · \(ForecastModelName.short(report.modelID))")
+                    .font(.headline)
+                Text(verbatim: "\(Clock.dateTime(report.start, zone: JMATime.zone)) – \(Clock.dateTime(report.end, zone: JMATime.zone))")
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondary)
+                ForEach(report.leads) { lead in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: "\(lead.leadDays)日前の予報")
+                            .font(.subheadline.weight(.medium))
+                        Text(verbatim: "MAE \(Measure.number(lead.stats.mae, digits: 2))℃  RMSE \(Measure.number(lead.stats.rmse, digits: 2))℃  差 \(Measure.signed(lead.stats.bias, digits: 2, suffix: "℃"))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Palette.text)
+                        Text(verbatim: "最大 \(Measure.number(lead.stats.maxAbsolute, digits: 2))℃ · \(lead.stats.pairedCount)件")
+                            .font(.caption)
+                            .foregroundStyle(Palette.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+                }
+                Text("件数は直近およそ2日です。30日分やモデルの優劣は、この件数では出しません。初期時刻は応答にありません。")
+                    .font(.caption)
                     .foregroundStyle(Palette.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Button("実測と比べる") {
-                    Task { await model.verify(place: places.selected, services: services, preferences: preferences) }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(Palette.accent)
-                .frame(minHeight: 44)
-                switch model.accuracy {
-                case .idle:
-                    EmptyView()
-                case .loading:
-                    ProgressView("観測と過去予報を揃えています")
-                case .failed(let message, _):
-                    Text(message).font(.subheadline)
-                case .loaded(let report, _, _):
-                    Text(verbatim: "\(report.stationName)（\(report.stationID)）")
-                        .font(.headline)
-                    Text(verbatim: "\(report.modelID) · \(report.seriesName)")
-                        .font(.caption)
-                        .foregroundStyle(Palette.secondary)
-                    Text(verbatim: "\(Clock.dateTime(report.start, zone: JMATime.zone)) – \(Clock.dateTime(report.end, zone: JMATime.zone))")
-                        .font(.caption)
-                        .foregroundStyle(Palette.secondary)
-                    MetricTile(title: "MAE", value: Measure.number(report.stats.mae, digits: 2) + " °C", caption: "平均絶対誤差")
-                    MetricTile(title: "Bias", value: Measure.signed(report.stats.bias, digits: 2, suffix: " °C"), caption: "予報 − 実測")
-                    Text(verbatim: "件数 \(report.stats.pairedCount) / \(report.stats.sampleCount) · 欠測率 \(Measure.percent((report.stats.missingRate ?? 0) * 100))")
-                        .font(.subheadline.monospacedDigit())
-                    Text("リードタイムは previous_day1 という系列名です。初期時刻が応答に無いので、時間数にはしていません。")
-                        .font(.caption)
-                        .foregroundStyle(Palette.secondary)
-                }
             }
         }
     }
 
-    private func seriesName(_ id: String) -> String {
-        switch id {
-        case "ecmwf_ifs025": return "ECMWF"
-        case "gfs_seamless": return "GFS"
-        default: return id
+    private func modelDeltas(_ bundle: ComparisonBundle) -> String? {
+        guard let reference = bundle.series.first(where: { $0.id == "jma_seamless" }) else { return nil }
+        let parts = bundle.series.filter { $0.id != "jma_seamless" }.compactMap { other -> String? in
+            let delta = Stats.meanDelta(reference: reference.points, other: other.points)
+            guard let mean = delta.mean, delta.count >= 3 else { return nil }
+            return "\(ForecastModelName.short(other.id)) \(Measure.signed(mean, digits: 1, suffix: bundle.metric.unit))"
+        }
+        guard !parts.isEmpty else { return nil }
+        return "JMA より（同じ時刻の平均）: " + parts.joined(separator: "、")
+    }
+
+    private func visible(_ bundle: ComparisonBundle) -> ComparisonBundle {
+        let end = Date().addingTimeInterval(TimeInterval(model.window.rawValue * 3600))
+        let start = Date().addingTimeInterval(-3600)
+        let series = bundle.series
+            .filter { !model.hiddenModels.contains($0.id) }
+            .map { item in
+                ComparisonSeries(id: item.id, points: item.points.filter { $0.time >= start && $0.time <= end })
+            }
+        return ComparisonBundle(metric: bundle.metric, series: series, missing: bundle.missing, fetchedAt: bundle.fetchedAt)
+    }
+
+    private func modelToggles(_ bundle: ComparisonBundle) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(bundle.series) { item in
+                    let hidden = model.hiddenModels.contains(item.id)
+                    Button(ForecastModelName.short(item.id)) {
+                        if hidden { model.hiddenModels.remove(item.id) } else { model.hiddenModels.insert(item.id) }
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(hidden ? Palette.secondary : Palette.accent)
+                    .frame(minHeight: 44)
+                }
+            }
         }
     }
 
