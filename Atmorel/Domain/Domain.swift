@@ -1208,6 +1208,7 @@ enum OfficialLinks {
     static let snow = URL(string: "https://www.jma.go.jp/bosai/snow/")!
     static let distribution = URL(string: "https://www.jma.go.jp/bosai/wdist/")!
     static let estimate = URL(string: "https://www.jma.go.jp/bosai/suikei/")!
+    static let risk = URL(string: "https://www.jma.go.jp/bosai/risk/")!
     static let warnings = URL(string: "https://www.jma.go.jp/bosai/warning/")!
     static let portal = URL(string: "https://www.jma.go.jp/bosai/")!
     static let weatherMap = URL(string: "https://www.jma.go.jp/bosai/weather_map/")!

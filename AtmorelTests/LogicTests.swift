@@ -753,6 +753,33 @@ final class LogicTests: XCTestCase {
         XCTAssertNil(ExtraMap.linearRain.tile(basetime: "20261209060000", validtime: "20261209060000", z: 11, x: 1, y: 1))
     }
 
+    func testRiskMapsKeepTheMemberInTheTileURL() throws {
+        let list = """
+        [{"basetime":"20261209070000","validtime":"20261209070000","member":"immed0","elements":["land","inund","rain_mesh","flood"]},
+         {"basetime":"20261209065000","validtime":"20261209065000","member":"immed1","elements":["land","rain_mesh"]},
+         {"basetime":"20261209064000","validtime":"20261209064000","member":"../none","elements":["land"]},
+         {"basetime":"20261209063000","validtime":"20261209063000","member":"none","elements":["land","inund"]}]
+        """.data(using: .utf8)!
+        let land = RadarParser.riskFrames(from: list, element: RiskLayer.land.element)
+        XCTAssertEqual(land.map(\.validtime), ["20261209063000", "20261209065000", "20261209070000"])
+        XCTAssertEqual(land.map(\.member), ["none", "immed1", "immed0"])
+        XCTAssertFalse(land[2].isForecast)
+        XCTAssertEqual(
+            RadarParser.riskFrames(from: list, element: RiskLayer.inundation.element).map(\.validtime),
+            ["20261209063000", "20261209070000"]
+        )
+        let tile = try XCTUnwrap(RiskLayer.land.tile(basetime: "20261209070000", validtime: "20261209070000", member: "immed0", z: 6, x: 56, y: 25))
+        XCTAssertEqual(
+            tile.absoluteString,
+            "https://www.jma.go.jp/bosai/jmatile/data/risk/20261209070000/immed0/20261209070000/surf/land/6/56/25.png"
+        )
+        let rain = try XCTUnwrap(RiskLayer.heavyRain.tile(basetime: "20261209065000", validtime: "20261209065000", member: "immed1", z: 4, x: 14, y: 6))
+        XCTAssertTrue(rain.absoluteString.hasSuffix("/rain_mesh/4/14/6.png"))
+        XCTAssertNil(RiskLayer.inundation.tile(basetime: "20261209070000", validtime: "20261209070000", member: "../none", z: 6, x: 1, y: 1))
+        XCTAssertNil(RiskLayer.land.tile(basetime: "20261209070000", validtime: "20261209070000", member: "immed0", z: 12, x: 1, y: 1))
+        XCTAssertNil(RiskLayer.land.tile(basetime: "20261209070000", validtime: "20261209070000", member: "immed0", z: 3, x: 1, y: 1))
+    }
+
     func testDistributionForecastKeepsNamedElements() throws {
         let list = """
         [{"basetime":"20261209020000","validtime":"20261210150000","elements":["wm","temp","r3","s3","wm_nd"]},

@@ -6,6 +6,8 @@ struct RadarFrame: Identifiable, Equatable, Sendable {
     var basetime: String
     var validtime: String
     var valid: Date
+    /// Path segment from the time list. Rain products omit it and stay `none`.
+    var member: String = "none"
     var id: String { validtime }
     var isForecast: Bool { validtime > basetime }
 }
@@ -438,6 +440,57 @@ enum SuikeiLayer: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Land, heavy-rain, and inundation risk. Tile names and the five legend colors were read from
+/// `risk.properties` and the normal legend SVGs on 2026-12-09. The time list's `member` is the URL segment.
+/// Flood is a vector tile, and the hazard-area rasters come from another site, so neither is drawn here.
+enum RiskLayer: String, CaseIterable, Identifiable, Sendable {
+    case land
+    case heavyRain
+    case inundation
+
+    var id: String { rawValue }
+    static let times = URL(string: "https://www.jma.go.jp/bosai/jmatile/data/risk/targetTimes.json")!
+    static let root = URL(string: "https://www.jma.go.jp/bosai/jmatile/data/risk")!
+    static let maximumZoom = 11
+
+    var element: String {
+        switch self {
+        case .land: "land"
+        case .heavyRain: "rain_mesh"
+        case .inundation: "inund"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .land: String(localized: "土砂")
+        case .heavyRain: String(localized: "大雨")
+        case .inundation: String(localized: "浸水")
+        }
+    }
+
+    var caption: String {
+        switch self {
+        case .land:
+            String(localized: "土砂キキクルです。上から、災害切迫（警戒レベル5相当）、危険（4相当）、警戒（3相当）、注意（2相当）、今後の情報等に留意です。実況と予測で判定しています。色の無いところは、その区分がありません。")
+        case .heavyRain:
+            String(localized: "大雨キキクルです。低地の浸水や中小河川の氾濫のおそれです。上から、災害切迫（警戒レベル5相当）、危険（4相当）、警戒（3相当）、注意（2相当）、今後の情報等に留意です。実況と予測で判定しています。色の無いところは、その区分がありません。")
+        case .inundation:
+            String(localized: "浸水キキクルです。上から、災害切迫（警戒レベル5相当）、危険（4相当）、警戒（3相当）、注意（2相当）、今後の情報等に留意です。実況と予測で判定しています。色の無いところは、その区分がありません。")
+        }
+    }
+
+    var source: String { "気象庁 キキクル" }
+
+    func tile(basetime: String, validtime: String, member: String, z: Int, x: Int, y: Int) -> URL? {
+        guard basetime.count == 14, validtime.count == 14,
+              basetime.allSatisfy(\.isNumber), validtime.allSatisfy(\.isNumber),
+              !member.isEmpty, member.allSatisfy({ $0.isLetter || $0.isNumber }),
+              (4...Self.maximumZoom).contains(z), x >= 0, y >= 0 else { return nil }
+        return URL(string: "\(Self.root.absoluteString)/\(basetime)/\(member)/\(validtime)/surf/\(element)/\(z)/\(x)/\(y).png")
+    }
+}
+
 enum RadarParser {
     static func frames(from data: Data, kind: NowcastKind = .rain) -> [RadarFrame] {
         frames(from: data, element: kind.rawValue)
@@ -451,8 +504,24 @@ enum RadarParser {
                   let elements = row["elements"] as? [String],
                   elements.contains(element),
                   let valid = JMATime.parseUTCKey(validtime) else { return nil }
-            return RadarFrame(basetime: basetime, validtime: validtime, valid: valid)
+            return RadarFrame(
+                basetime: basetime,
+                validtime: validtime,
+                valid: valid,
+                member: row["member"] as? String ?? "none"
+            )
         }
+    }
+
+    /// Kikikuru lists `immed0` and `none` as the path segment. A member with a slash is dropped.
+    static func riskFrames(from data: Data, element: String) -> [RadarFrame] {
+        var seen = Set<String>()
+        return frames(from: data, element: element)
+            .filter { frame in
+                !frame.member.isEmpty && frame.member.allSatisfy { $0.isLetter || $0.isNumber }
+            }
+            .filter { seen.insert($0.validtime).inserted }
+            .sorted { $0.validtime < $1.validtime }
     }
 
     /// `targetTimes.json` lists each `sjfcstmap` stamp twice, newest first.
@@ -529,6 +598,13 @@ struct RadarRepository: Sendable {
         return Remote(value: RadarSequence(frames: frames, fetchedAt: payload.fetchedAt), stale: payload.stale)
     }
 
+    func risk(_ layer: RiskLayer, policy: NetworkPolicy) async throws -> Remote<RadarSequence> {
+        let payload = try await http.get(url: RiskLayer.times, ttl: TTL.radar, policy: policy)
+        let frames = RadarParser.riskFrames(from: payload.data, element: layer.element)
+        guard !frames.isEmpty else { throw HTTPFailure.invalidResponse }
+        return Remote(value: RadarSequence(frames: frames, fetchedAt: payload.fetchedAt), stale: payload.stale)
+    }
+
     func estimate(_ layer: SuikeiLayer, policy: NetworkPolicy) async throws -> Remote<RadarSequence> {
         let payload = try await http.get(url: SuikeiLayer.times, ttl: TTL.radar, policy: policy)
         let frames = RadarParser.frames(from: payload.data, element: layer.element)
@@ -583,13 +659,14 @@ final class RainRadarOverlay: MKTileOverlay {
         self.init(frame: frame, root: RadarTiles.root, element: kind.rawValue, nativeZoom: kind.maximumZoom, displayZoom: 14, doubled: false)
     }
 
-    init(frame: RadarFrame, root: URL, element: String, nativeZoom: Int, displayZoom: Int, doubled: Bool) {
-        frameID = "\(element)-\(frame.id)"
+    init(frame: RadarFrame, root: URL, element: String, nativeZoom: Int, displayZoom: Int, doubled: Bool, member: String = "none") {
+        frameID = "\(element)-\(member)-\(frame.id)"
         self.frame = frame
         self.root = root
         self.element = element
         self.nativeZoom = nativeZoom
         self.doubled = doubled
+        self.member = member
         super.init(urlTemplate: nil)
         canReplaceMapContent = false
         minimumZ = 4
@@ -602,13 +679,15 @@ final class RainRadarOverlay: MKTileOverlay {
     private let element: String
     private let nativeZoom: Int
     private let doubled: Bool
+    private let member: String
 
     override func url(forTilePath path: MKTileOverlayPath) -> URL {
         guard frame.basetime.count == 14, frame.validtime.count == 14,
+              !member.isEmpty, member.allSatisfy({ $0.isLetter || $0.isNumber }),
               let slice = RadarZoom.slice(z: path.z, x: path.x, y: path.y, maxNativeZoom: nativeZoom, doubled: doubled) else {
             return RadarTiles.root
         }
-        return URL(string: "\(root.absoluteString)/\(frame.basetime)/none/\(frame.validtime)/surf/\(element)/\(slice.z)/\(slice.x)/\(slice.y).png")
+        return URL(string: "\(root.absoluteString)/\(frame.basetime)/\(member)/\(frame.validtime)/surf/\(element)/\(slice.z)/\(slice.x)/\(slice.y).png")
             ?? RadarTiles.root
     }
 

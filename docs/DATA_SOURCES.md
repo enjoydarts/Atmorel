@@ -57,6 +57,7 @@ bosai の JSON は、気象庁サイト向けの配信であり、第三者向�
 | 雷・竜巻タイル | 雨雲と同じパスで要素が `thns` または `trns`。実タイルは偶数ズームで、ネイティブ最大は 9。`liden` は使わない |
 | 降水短時間 | `jmatile/data/rasrf/targetTimes.json` と `jmatile/data/rasrf/{basetime}/none/{validtime}/surf/rasrf/{z}/{x}/{y}.png`。偶数ズーム 4–10。表示は 14 まで親タイルを拡大 |
 | 線状降水帯予測マップ | 同じ `targetTimes.json` の `sjfcstmap` 行と `rasrf/{basetime}/none/{validtime}/surf/sjfcstmap/{z}/{x}/{y}.png`。同じ時刻の重複は除く。偶数ズーム 4–10。表示は 14 まで親タイルを拡大 |
+| キキクル | `jmatile/data/risk/targetTimes.json` と `risk/{basetime}/{member}/{validtime}/surf/{要素}/{z}/{x}/{y}.png`。要素は `land` `rain_mesh` `inund`。`member` は時刻一覧の値。偶数ズームで、実タイルは 11 まで、表示は 14 まで親タイルを拡大。洪水と災害警戒区域は使わない |
 | 積雪の深さ | `jmatile/data/snow/targetTimes.json` と `jmatile/data/snow/{basetime}/none/{validtime}/surf/snowd/{z}/{x}/{y}.png`。偶数ズーム 4–10。表示は 14 まで親タイルを拡大。`snowf03h` は使わない |
 | 推計気象分布 | `jmatile/data/suikeikishou/targetTimes.json` と `suikeikishou/{basetime}/none/{validtime}/surf/{要素}/{z}/{x}/{y}.png`。要素は `wthr` `temp` `suns1h`。タイルは 512px。URL の x y は偶数ズームの 256px 格子を半分にしたもの |
 | 天気分布予報 | `jmatile/data/wdist/targetTimes.json` と `jmatile/data/wdist/{basetime}/none/{validtime}/surf/{要素}/{z}/{x}/{y}.png`。要素は `wm` `temp` `r3` `s3` `max_temp` `min_temp`。偶数ズーム 4–10。表示は 11 まで親タイルを拡大。`*_nd` と `*_point` は使わない |
@@ -78,4 +79,4 @@ bosai の JSON は、気象庁サイト向けの配信であり、第三者向�
 
 ## このアプリが作らないもの
 
-独自の予報、警報文の書き換え、欠測の 0 埋め、未知の天気コードの言葉への置き換え、です。雨雲は確認した `hrpns`、雷は `thns`、竜巻は `trns`、降水短時間は `rasrf`、線状降水帯予測マップは `sjfcstmap`、積雪深は `snowd` です。ひまわりは確認した3バンドです。天気分布予報は、凡例とタイルの色が一致した `wm` `temp` `r3` `s3` `max_temp` `min_temp` だけです。線状降水帯の発生を示す楕円は出していません。
+独自の予報、警報文の書き換え、欠測の 0 埋め、未知の天気コードの言葉への置き換え、です。雨雲は確認した `hrpns`、雷は `thns`、竜巻は `trns`、降水短時間は `rasrf`、線状降水帯予測マップは `sjfcstmap`、キキクルは `land` `rain_mesh` `inund`、積雪深は `snowd` です。ひまわりは確認した3バンドです。天気分布予報は、凡例とタイルの色が一致した `wm` `temp` `r3` `s3` `max_temp` `min_temp` だけです。線状降水帯の発生を示す楕円は出していません。
