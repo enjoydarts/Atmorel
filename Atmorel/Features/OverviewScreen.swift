@@ -10,7 +10,8 @@ final class OverviewModel {
     var typhoon: LoadPhase<TyphoonStatus> = .idle
     var routes: LoadPhase<TyphoonRoutes> = .idle
     var chances: LoadPhase<WarningProbabilityBulletin> = .idle
-    var chart: LoadPhase<SurfaceChart> = .idle
+    var chart: LoadPhase<SurfaceCharts> = .idle
+    var chartKind: SurfaceChartKind = .analysis
     var seasons: LoadPhase<SeasonReport> = .idle
     var dust: LoadPhase<DustChart> = .idle
     var officeCode: String = ""
@@ -394,22 +395,22 @@ struct OverviewScreen: View {
                     Text("取得できないことを、天気図なしとは書いていません。")
                         .font(.caption)
                         .foregroundStyle(Palette.secondary)
-                case .loaded(let chart, _, _):
-                    if let image = UIImage(data: chart.image) {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .accessibilityLabel(String(localized: "気象庁の地上天気図"))
-                    } else {
-                        Text("画像を表示できませんでした。")
+                case .loaded(let set, _, _):
+                    Picker("天気図", selection: $model.chartKind) {
+                        ForEach(SurfaceChartKind.allCases, id: \.self) { kind in
+                            Text(kind.rawValue).tag(kind)
+                        }
                     }
-                    Text("気象庁の地上天気図です。色の意味は図の中の凡例に従います。")
-                        .font(.caption)
-                        .foregroundStyle(Palette.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let reference = chart.reference {
-                        Text(verbatim: "ファイル名の基準時刻 \(Clock.dateTime(reference, zone: JMATime.zone))")
-                            .font(.caption.monospacedDigit())
+                    .pickerStyle(.segmented)
+                    if let chart = set.charts.first(where: { $0.kind == model.chartKind }) {
+                        chartImage(chart)
+                    } else {
+                        Text("この区分の図はありません。")
+                            .foregroundStyle(Palette.secondary)
+                    }
+                    if set.missing > 0 {
+                        Text("一部の図を取得できませんでした。")
+                            .font(.caption)
                             .foregroundStyle(Palette.secondary)
                     }
                 }
@@ -418,6 +419,47 @@ struct OverviewScreen: View {
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 }
             }
+        }
+    }
+
+    private func chartImage(_ chart: SurfaceChart) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let image = UIImage(data: chart.image) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .accessibilityLabel(chartAccessibility(chart.kind))
+            } else {
+                Text("画像を表示できませんでした。")
+            }
+            Text(chartCaption(chart.kind))
+                .font(.caption)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let valid = chart.valid {
+                Text(verbatim: "\(chart.kind == .analysis ? "基準時刻" : "予想時刻") \(Clock.dateTime(valid, zone: JMATime.zone))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(Palette.secondary)
+            }
+        }
+    }
+
+    private func chartCaption(_ kind: SurfaceChartKind) -> String {
+        switch kind {
+        case .analysis:
+            String(localized: "気象庁の地上天気図です。色の意味は図の中の凡例に従います。")
+        case .forecast24:
+            String(localized: "気象庁の24時間予想天気図です。基準時刻のUTCに24時間を足した時刻を、日本時間で示します。色の意味は図の中の凡例に従います。")
+        case .forecast48:
+            String(localized: "気象庁の48時間予想天気図です。基準時刻のUTCに48時間を足した時刻を、日本時間で示します。色の意味は図の中の凡例に従います。")
+        }
+    }
+
+    private func chartAccessibility(_ kind: SurfaceChartKind) -> String {
+        switch kind {
+        case .analysis: String(localized: "気象庁の地上天気図")
+        case .forecast24: String(localized: "気象庁の24時間予想天気図")
+        case .forecast48: String(localized: "気象庁の48時間予想天気図")
         }
     }
 

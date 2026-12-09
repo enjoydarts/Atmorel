@@ -10,8 +10,10 @@ struct RadarScreen: View {
     @State private var thunderSequence: RadarSequence?
     @State private var tornadoSequence: RadarSequence?
     @State private var shortRainSequence: RadarSequence?
+    @State private var linearSequence: RadarSequence?
     @State private var snowSequence: RadarSequence?
     @State private var distributionSequences: [DistributionLayer: RadarSequence] = [:]
+    @State private var estimateSequences: [SuikeiLayer: RadarSequence] = [:]
     @State private var index = 0
     @State private var playing = false
     @State private var failure: String?
@@ -30,7 +32,9 @@ struct RadarScreen: View {
                 nowcast: layer == .satellite ? nil : current,
                 tileRoot: layer.tileRoot,
                 tileElement: layer.tileElement,
-                tileZoom: layer.tileZoom,
+                nativeZoom: layer.nativeZoom,
+                displayZoom: layer.displayZoom,
+                tileDoubled: layer.suikei != nil,
                 satellite: layer == .satellite ? satelliteFrame : nil,
                 band: band,
                 place: places.selected,
@@ -47,6 +51,11 @@ struct RadarScreen: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(.leading, 12)
                     .padding(.top, 8)
+            } else if layer == .linearRain {
+                linearLegend
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(.leading, 12)
+                    .padding(.top, 8)
             } else if layer == .snow {
                 snowLegend
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -54,6 +63,11 @@ struct RadarScreen: View {
                     .padding(.top, 8)
             } else if let kind = layer.distribution {
                 distributionLegend(kind)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(.leading, 12)
+                    .padding(.top, 8)
+            } else if let kind = layer.suikei {
+                estimateLegend(kind)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(.leading, 12)
                     .padding(.top, 8)
@@ -87,6 +101,8 @@ struct RadarScreen: View {
                 Task { await loadActivity(.tornado, force: false) }
             case .shortRain where shortRainSequence == nil:
                 Task { await loadExtra(.shortRain, force: false) }
+            case .linearRain where linearSequence == nil:
+                Task { await loadExtra(.linearRain, force: false) }
             case .snow where snowSequence == nil:
                 Task { await loadExtra(.snowDepth, force: false) }
             case .weather, .temperature, .rain3h, .snow3h, .high, .low:
@@ -97,6 +113,14 @@ struct RadarScreen: View {
                         index = stored.openingIndex
                     }
                 }
+            case .estimateWeather, .estimateTemperature, .sunshine:
+                if let kind = new.suikei {
+                    if estimateSequences[kind] == nil {
+                        Task { await loadEstimate(kind, force: false) }
+                    } else if let stored = estimateSequences[kind] {
+                        index = stored.latestObservationIndex
+                    }
+                }
             case .rain:
                 if let sequence { index = min(index, max(sequence.frames.count - 1, 0)) }
             case .thunder:
@@ -105,6 +129,8 @@ struct RadarScreen: View {
                 if let tornadoSequence { index = tornadoSequence.latestObservationIndex }
             case .shortRain:
                 if let shortRainSequence { index = shortRainSequence.latestObservationIndex }
+            case .linearRain:
+                if let linearSequence { index = linearSequence.latestObservationIndex }
             case .snow:
                 if let snowSequence { index = snowSequence.latestObservationIndex }
             default:
@@ -119,9 +145,12 @@ struct RadarScreen: View {
         case .thunder: thunderSequence
         case .tornado: tornadoSequence
         case .shortRain: shortRainSequence
+        case .linearRain: linearSequence
         case .snow: snowSequence
         case .weather, .temperature, .rain3h, .snow3h, .high, .low:
             layer.distribution.flatMap { distributionSequences[$0] }
+        case .estimateWeather, .estimateTemperature, .sunshine:
+            layer.suikei.flatMap { estimateSequences[$0] }
         case .satellite: nil
         }
     }
@@ -134,6 +163,17 @@ struct RadarScreen: View {
     private var current: RadarFrame? {
         guard let frames = active?.frames, frames.indices.contains(index) else { return nil }
         return frames[index]
+    }
+
+    /// `sjfcstmap` stamps have basetime equal to validtime, but the red area is a forecast for the next three hours.
+    private func phaseLabel(_ frame: RadarFrame) -> String {
+        if layer.suikei != nil { return "推計" }
+        if layer == .linearRain || frame.isForecast { return "予測" }
+        return "実況"
+    }
+
+    private func predictedTone(_ frame: RadarFrame) -> Bool {
+        layer == .linearRain || (layer.suikei == nil && frame.isForecast)
     }
 
     private func legend(shortTerm: Bool) -> some View {
@@ -159,6 +199,23 @@ struct RadarScreen: View {
         .accessibilityLabel(shortTerm
             ? String(localized: "降水短時間予報の1時間降水量。濃い紫が80ミリ以上、一番薄い色が1ミリ未満。")
             : String(localized: "降水強度。濃い紫が80ミリ以上、一番薄い色が1ミリ未満。単位は1時間あたりミリメートル"))
+    }
+
+    private var linearLegend: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(Color(red: 1, green: 0, blue: 0))
+                .frame(width: 14, height: 10)
+            Text(ExtraMap.linearRain.caption)
+                .font(.caption2)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 168, alignment: .leading)
+        }
+        .padding(8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(ExtraMap.linearRain.caption)
     }
 
     private var snowLegend: some View {
@@ -273,11 +330,17 @@ struct RadarScreen: View {
             if loading && shortRainSequence == nil && layer == .shortRain {
                 ProgressView("降水短時間予報を取得しています")
             }
+            if loading && linearSequence == nil && layer == .linearRain {
+                ProgressView("線状降水帯予測マップを取得しています")
+            }
             if loading && snowSequence == nil && layer == .snow {
                 ProgressView("積雪を取得しています")
             }
             if let kind = layer.distribution, loading, distributionSequences[kind] == nil {
                 ProgressView("天気分布予報を取得しています")
+            }
+            if let kind = layer.suikei, loading, estimateSequences[kind] == nil {
+                ProgressView("推計気象分布を取得しています")
             }
             if loading && satelliteFrames.isEmpty && layer == .satellite {
                 ProgressView("ひまわりを取得しています")
@@ -290,9 +353,12 @@ struct RadarScreen: View {
                         case .thunder: await loadActivity(.thunder, force: true)
                         case .tornado: await loadActivity(.tornado, force: true)
                         case .shortRain: await loadExtra(.shortRain, force: true)
+                        case .linearRain: await loadExtra(.linearRain, force: true)
                         case .snow: await loadExtra(.snowDepth, force: true)
                         case .weather, .temperature, .rain3h, .snow3h, .high, .low:
                             if let kind = layer.distribution { await loadDistribution(kind, force: true) }
+                        case .estimateWeather, .estimateTemperature, .sunshine:
+                            if let kind = layer.suikei { await loadEstimate(kind, force: true) }
                         case .satellite: await loadSatellite(true)
                         }
                     }
@@ -326,9 +392,9 @@ struct RadarScreen: View {
                     Text(Clock.dateTime(frame.valid, zone: JMATime.zone))
                         .font(.headline)
                         .foregroundStyle(Palette.text)
-                    Text(frame.isForecast ? "予測" : "実況")
+                    Text(phaseLabel(frame))
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(frame.isForecast ? Palette.navy : Palette.accent)
+                        .foregroundStyle(predictedTone(frame) ? Palette.navy : Palette.accent)
                     Spacer()
                     Button {
                         trackUser = true
@@ -422,6 +488,7 @@ struct RadarScreen: View {
             let remote = try await services.radar.extra(map, policy: policy)
             switch map {
             case .shortRain: shortRainSequence = remote.value
+            case .linearRain: linearSequence = remote.value
             case .snowDepth: snowSequence = remote.value
             }
             stale = remote.stale
@@ -447,6 +514,67 @@ struct RadarScreen: View {
             let message = UserMessage.describe(error)
             if !message.isEmpty, layer.distribution == kind { failure = message }
         }
+    }
+
+    private func loadEstimate(_ kind: SuikeiLayer, force: Bool) async {
+        loading = true
+        defer { loading = false }
+        let policy = services.paths.policy(reload: force, wifiOnly: preferences.wifiOnly)
+        do {
+            let remote = try await services.radar.estimate(kind, policy: policy)
+            estimateSequences[kind] = remote.value
+            stale = remote.stale
+            failure = nil
+            if layer.suikei == kind { index = remote.value.latestObservationIndex }
+        } catch {
+            let message = UserMessage.describe(error)
+            if !message.isEmpty, layer.suikei == kind { failure = message }
+        }
+    }
+
+    private func estimateLegend(_ kind: SuikeiLayer) -> some View {
+        let rows: [(String, Color)] = switch kind {
+        case .weather: DistributionSwatches.rows(.weather)
+        case .temperature: DistributionSwatches.rows(.temperature)
+        case .sunshine:
+            [
+                ("1.0", Color(red: 248 / 255, green: 0, blue: 0)),
+                ("0.8", Color(red: 248 / 255, green: 176 / 255, blue: 0)),
+                ("0.6", Color(red: 240 / 255, green: 230 / 255, blue: 136 / 255)),
+                ("0.4", Color(red: 224 / 255, green: 224 / 255, blue: 224 / 255)),
+                ("0.2", Color(red: 188 / 255, green: 188 / 255, blue: 188 / 255)),
+                ("0.0", Color(red: 154 / 255, green: 154 / 255, blue: 154 / 255)),
+                ("", Color(red: 120 / 255, green: 120 / 255, blue: 120 / 255))
+            ]
+        }
+        return VStack(alignment: .leading, spacing: 2) {
+            if !kind.unit.isEmpty {
+                Text(kind.unit)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Palette.text)
+            }
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(row.1)
+                        .frame(width: 14, height: 8)
+                    if !row.0.isEmpty {
+                        Text(row.0)
+                            .font(.caption2)
+                            .foregroundStyle(Palette.text)
+                    }
+                }
+            }
+            Text(kind.caption)
+                .font(.caption2)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 168, alignment: .leading)
+        }
+        .padding(8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(kind.caption)
     }
 
     private func distributionLegend(_ kind: DistributionLayer) -> some View {
@@ -511,8 +639,9 @@ struct RadarScreen: View {
 }
 
 private enum RadarLayer: String, CaseIterable, Identifiable {
-    case rain, thunder, tornado, shortRain, snow, satellite
+    case rain, thunder, tornado, shortRain, linearRain, snow, satellite
     case weather, temperature, rain3h, snow3h, high, low
+    case estimateWeather, estimateTemperature, sunshine
     var id: String { rawValue }
 
     var title: String {
@@ -521,10 +650,13 @@ private enum RadarLayer: String, CaseIterable, Identifiable {
         case .thunder: NowcastKind.thunder.title
         case .tornado: NowcastKind.tornado.title
         case .shortRain: ExtraMap.shortRain.title
+        case .linearRain: ExtraMap.linearRain.title
         case .snow: ExtraMap.snowDepth.title
         case .satellite: String(localized: "衛星")
         case .weather, .temperature, .rain3h, .snow3h, .high, .low:
             distribution?.title ?? ""
+        case .estimateWeather, .estimateTemperature, .sunshine:
+            suikei?.title ?? ""
         }
     }
 
@@ -532,13 +664,15 @@ private enum RadarLayer: String, CaseIterable, Identifiable {
         switch self {
         case .thunder: .thunder
         case .tornado: .tornado
-        case .rain, .shortRain, .snow, .satellite, .weather, .temperature, .rain3h, .snow3h, .high, .low: .rain
+        case .rain, .shortRain, .linearRain, .snow, .satellite, .weather, .temperature, .rain3h, .snow3h, .high, .low,
+                .estimateWeather, .estimateTemperature, .sunshine: .rain
         }
     }
 
     var extra: ExtraMap? {
         switch self {
         case .shortRain: .shortRain
+        case .linearRain: .linearRain
         case .snow: .snowDepth
         default: nil
         }
@@ -556,27 +690,47 @@ private enum RadarLayer: String, CaseIterable, Identifiable {
         }
     }
 
+    var suikei: SuikeiLayer? {
+        switch self {
+        case .estimateWeather: .weather
+        case .estimateTemperature: .temperature
+        case .sunshine: .sunshine
+        default: nil
+        }
+    }
+
     var tileRoot: URL {
         if let extra { return extra.root }
         if distribution != nil { return DistributionLayer.root }
+        if suikei != nil { return SuikeiLayer.root }
         return RadarTiles.root
     }
 
     var tileElement: String {
         if let extra { return extra.element }
         if let distribution { return distribution.element }
+        if let suikei { return suikei.element }
         return kind.rawValue
     }
 
-    var tileZoom: Int {
+    var nativeZoom: Int {
         if let extra { return extra.maximumZoom }
         if distribution != nil { return DistributionLayer.maximumZoom }
+        if suikei != nil { return SuikeiLayer.maximumZoom }
         return kind.maximumZoom
+    }
+
+    /// The official page draws past the native even zoom by scaling the parent tile.
+    var displayZoom: Int {
+        if distribution != nil { return 11 }
+        if suikei != nil { return 12 }
+        return 14
     }
 
     var source: String {
         if let extra { return extra.source }
         if let distribution { return distribution.source }
+        if let suikei { return suikei.source }
         if self == .satellite { return SatelliteBand.infrared.source }
         return kind.source
     }
@@ -584,8 +738,10 @@ private enum RadarLayer: String, CaseIterable, Identifiable {
     var officialURL: URL {
         switch self {
         case .shortRain: OfficialLinks.shortRain
+        case .linearRain: OfficialLinks.linearRain
         case .snow: OfficialLinks.snow
         case .weather, .temperature, .rain3h, .snow3h, .high, .low: OfficialLinks.distribution
+        case .estimateWeather, .estimateTemperature, .sunshine: OfficialLinks.estimate
         default: OfficialLinks.nowcast
         }
     }
@@ -593,8 +749,10 @@ private enum RadarLayer: String, CaseIterable, Identifiable {
     var officialTitle: String {
         switch self {
         case .shortRain: String(localized: "気象庁の降水短時間予報")
+        case .linearRain: String(localized: "気象庁の線状降水帯予測マップ")
         case .snow: String(localized: "気象庁の積雪")
         case .weather, .temperature, .rain3h, .snow3h, .high, .low: String(localized: "気象庁の天気分布予報")
+        case .estimateWeather, .estimateTemperature, .sunshine: String(localized: "気象庁の推計気象分布")
         default: String(localized: "気象庁の雨雲ページ")
         }
     }
@@ -604,9 +762,11 @@ private enum RadarLayer: String, CaseIterable, Identifiable {
         case .rain: String(localized: "雨雲の時刻")
         case .thunder, .tornado: String(localized: "ナウキャストの時刻")
         case .shortRain: String(localized: "降水短時間予報の時刻")
+        case .linearRain: String(localized: "線状降水帯予測マップの時刻")
         case .snow: String(localized: "積雪の時刻")
         case .satellite: String(localized: "ひまわりの時刻")
         case .weather, .temperature, .rain3h, .snow3h, .high, .low: String(localized: "天気分布予報の時刻")
+        case .estimateWeather, .estimateTemperature, .sunshine: String(localized: "推計気象分布の時刻")
         }
     }
 }
@@ -675,7 +835,9 @@ struct RadarMap: UIViewRepresentable {
     var nowcast: RadarFrame?
     var tileRoot: URL = RadarTiles.root
     var tileElement: String = NowcastKind.rain.rawValue
-    var tileZoom: Int = NowcastKind.rain.maximumZoom
+    var nativeZoom: Int = NowcastKind.rain.maximumZoom
+    var displayZoom: Int = 14
+    var tileDoubled = false
     var satellite: SatelliteFrame?
     var band: SatelliteBand = .infrared
     var place: Place?
@@ -722,7 +884,7 @@ struct RadarMap: UIViewRepresentable {
         if context.coordinator.frameID != nextID {
             map.overlays.compactMap { $0 as? MKTileOverlay }.forEach(map.removeOverlay)
             if let nowcast {
-                map.addOverlay(RainRadarOverlay(frame: nowcast, root: tileRoot, element: tileElement, maximumZoom: tileZoom), level: .aboveRoads)
+                map.addOverlay(RainRadarOverlay(frame: nowcast, root: tileRoot, element: tileElement, nativeZoom: nativeZoom, displayZoom: displayZoom, doubled: tileDoubled), level: .aboveRoads)
             } else if let satellite {
                 map.addOverlay(HimawariOverlay(frame: satellite, band: band), level: .aboveRoads)
             }

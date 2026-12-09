@@ -213,17 +213,40 @@ struct OverviewRepository: Sendable {
         return Remote(value: bulletin, stale: payload.stale)
     }
 
-    func surfaceChart(policy: NetworkPolicy) async throws -> Remote<SurfaceChart> {
+    func surfaceChart(policy: NetworkPolicy) async throws -> Remote<SurfaceCharts> {
         let listURL = URL(string: "https://www.jma.go.jp/bosai/weather_map/data/list.json")!
         let list = try await http.get(url: listURL, ttl: TTL.overview, policy: policy)
-        guard let picked = WeatherChartParser.latestJapanColor(from: list.data),
-              let imageURL = URL(string: "https://www.jma.go.jp/bosai/weather_map/data/png/\(picked.filename)") else {
-            throw HTTPFailure.invalidResponse
+        let picks = WeatherChartParser.japanColor(from: list.data)
+        guard !picks.isEmpty else { throw HTTPFailure.invalidResponse }
+        var charts: [SurfaceChart] = []
+        var stale = list.stale
+        var missing = 0
+        for pick in picks {
+            guard let imageURL = URL(string: "https://www.jma.go.jp/bosai/weather_map/data/png/\(pick.filename)") else {
+                missing += 1
+                continue
+            }
+            do {
+                let image = try await http.get(url: imageURL, ttl: TTL.overview, policy: policy)
+                guard image.data.starts(with: Data([0x89, 0x50, 0x4E, 0x47])) else {
+                    missing += 1
+                    continue
+                }
+                charts.append(SurfaceChart(
+                    image: image.data,
+                    reference: pick.reference,
+                    filename: pick.filename,
+                    kind: pick.kind
+                ))
+                stale = stale || image.stale
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                missing += 1
+            }
         }
-        let image = try await http.get(url: imageURL, ttl: TTL.overview, policy: policy)
-        guard image.data.starts(with: Data([0x89, 0x50, 0x4E, 0x47])) else { throw HTTPFailure.invalidResponse }
-        let chart = SurfaceChart(image: image.data, reference: picked.reference, filename: picked.filename)
-        return Remote(value: chart, stale: list.stale || image.stale)
+        guard !charts.isEmpty else { throw HTTPFailure.invalidResponse }
+        return Remote(value: SurfaceCharts(charts: charts, missing: missing), stale: stale)
     }
 
     func seasons(policy: NetworkPolicy) async throws -> Remote<SeasonReport> {

@@ -1204,8 +1204,10 @@ enum ChanceMatch {
 enum OfficialLinks {
     static let nowcast = URL(string: "https://www.jma.go.jp/bosai/nowc/")!
     static let shortRain = URL(string: "https://www.jma.go.jp/bosai/kaikotan/")!
+    static let linearRain = URL(string: "https://www.jma.go.jp/bosai/kaikotan/#elements:sjfcstmap")!
     static let snow = URL(string: "https://www.jma.go.jp/bosai/snow/")!
     static let distribution = URL(string: "https://www.jma.go.jp/bosai/wdist/")!
+    static let estimate = URL(string: "https://www.jma.go.jp/bosai/suikei/")!
     static let warnings = URL(string: "https://www.jma.go.jp/bosai/warning/")!
     static let portal = URL(string: "https://www.jma.go.jp/bosai/")!
     static let weatherMap = URL(string: "https://www.jma.go.jp/bosai/weather_map/")!

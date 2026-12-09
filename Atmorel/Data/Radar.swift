@@ -1,5 +1,6 @@
 import Foundation
 import MapKit
+import UIKit
 
 struct RadarFrame: Identifiable, Equatable, Sendable {
     var basetime: String
@@ -55,6 +56,98 @@ enum NowcastKind: String, Sendable {
         case .thunder: "気象庁 雷ナウキャスト"
         case .tornado: "気象庁 竜巻ナウキャスト"
         }
+    }
+}
+
+/// JMA image tiles use `zoomUse="even"`. Real PNGs exist only at even zooms.
+/// An odd zoom, or a zoom above the native maximum, is a piece of that parent tile.
+enum RadarZoom {
+    struct Native: Equatable {
+        var z: Int
+        var x: Int
+        var y: Int
+        /// Requested tiles across one native tile. 1 means the native tile is used whole.
+        var span: Int
+    }
+
+    static func native(z: Int, x: Int, y: Int, maxNativeZoom: Int) -> Native? {
+        guard z >= 4, x >= 0, y >= 0, maxNativeZoom >= 4 else { return nil }
+        let capped = min(z, maxNativeZoom)
+        let sourceZ = capped.isMultiple(of: 2) ? capped : capped - 1
+        guard sourceZ >= 4, z >= sourceZ else { return nil }
+        let span = 1 << (z - sourceZ)
+        return Native(z: sourceZ, x: x / span, y: y / span, span: span)
+    }
+
+    /// Pixel rectangle inside the published PNG for one MapKit tile.
+    /// `doubled` is the 512px grid used by 推計気象分布: URL x/y are half the 256-grid.
+    static func slice(z: Int, x: Int, y: Int, maxNativeZoom: Int, doubled: Bool) -> Slice? {
+        guard let native = native(z: z, x: x, y: y, maxNativeZoom: maxNativeZoom) else { return nil }
+        if doubled {
+            let cover = native.span * 2
+            let length = 512 / cover
+            return Slice(
+                z: native.z,
+                x: x / cover,
+                y: y / cover,
+                originX: (x % cover) * length,
+                originY: (y % cover) * length,
+                length: length
+            )
+        }
+        let length = 256 / native.span
+        return Slice(
+            z: native.z,
+            x: native.x,
+            y: native.y,
+            originX: (x % native.span) * length,
+            originY: (y % native.span) * length,
+            length: length
+        )
+    }
+
+    struct Slice: Equatable {
+        var z: Int
+        var x: Int
+        var y: Int
+        var originX: Int
+        var originY: Int
+        var length: Int
+    }
+}
+
+enum RadarTileImage {
+    /// Crops the native tile down to the requested slippy-map tile and re-encodes it.
+    /// Source files are often indexed PNGs. MapKit paints the re-encoded image.
+    static func png(from data: Data, native: RadarZoom.Native, x: Int, y: Int) -> Data? {
+        let length = 256 / max(native.span, 1)
+        return png(from: data, slice: RadarZoom.Slice(
+            z: native.z,
+            x: native.x,
+            y: native.y,
+            originX: (x % native.span) * length,
+            originY: (y % native.span) * length,
+            length: length
+        ))
+    }
+
+    static func png(from data: Data, slice: RadarZoom.Slice) -> Data? {
+        guard slice.length > 0, let image = UIImage(data: data), image.size.width > 0 else { return nil }
+        let tile: CGFloat = 256
+        let scale = tile / CGFloat(slice.length)
+        let format = UIGraphicsImageRendererFormat()
+        format.opaque = false
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: tile, height: tile), format: format)
+        let drawn = renderer.image { _ in
+            image.draw(in: CGRect(
+                x: -CGFloat(slice.originX) * scale,
+                y: -CGFloat(slice.originY) * scale,
+                width: image.size.width * scale,
+                height: image.size.height * scale
+            ))
+        }
+        return drawn.pngData()
     }
 }
 
@@ -157,22 +250,23 @@ enum HimawariParser {
     }
 }
 
-/// Precipitation short-term forecast and snow depth. Roots and elements were read from the
-/// kaikotan and snow property tables on 2026-12-09, and the PNG tiles returned 200.
+/// Precipitation short-term forecast, the linear-rainband forecast map, and snow depth.
+/// Roots and elements were read from the kaikotan and snow property tables on 2026-12-09.
 enum ExtraMap: String, Sendable {
     case shortRain
+    case linearRain
     case snowDepth
 
     var times: URL {
         switch self {
-        case .shortRain: URL(string: "https://www.jma.go.jp/bosai/jmatile/data/rasrf/targetTimes.json")!
+        case .shortRain, .linearRain: URL(string: "https://www.jma.go.jp/bosai/jmatile/data/rasrf/targetTimes.json")!
         case .snowDepth: URL(string: "https://www.jma.go.jp/bosai/jmatile/data/snow/targetTimes.json")!
         }
     }
 
     var root: URL {
         switch self {
-        case .shortRain: URL(string: "https://www.jma.go.jp/bosai/jmatile/data/rasrf")!
+        case .shortRain, .linearRain: URL(string: "https://www.jma.go.jp/bosai/jmatile/data/rasrf")!
         case .snowDepth: URL(string: "https://www.jma.go.jp/bosai/jmatile/data/snow")!
         }
     }
@@ -180,6 +274,7 @@ enum ExtraMap: String, Sendable {
     var element: String {
         switch self {
         case .shortRain: "rasrf"
+        case .linearRain: "sjfcstmap"
         case .snowDepth: "snowd"
         }
     }
@@ -189,6 +284,7 @@ enum ExtraMap: String, Sendable {
     var title: String {
         switch self {
         case .shortRain: String(localized: "短時間")
+        case .linearRain: String(localized: "線状降水帯")
         case .snowDepth: String(localized: "積雪")
         }
     }
@@ -196,6 +292,7 @@ enum ExtraMap: String, Sendable {
     var caption: String {
         switch self {
         case .shortRain: String(localized: "降水短時間予報の1時間降水量です。雨雲ナウキャストとは別の予報です。")
+        case .linearRain: String(localized: "線状降水帯予測マップです。気象防災速報（線状降水帯直前予測）の補足で、赤は今後3時間以内に線状降水帯による大雨のおそれのある大まかな領域です。色の無いところは、その時刻の領域がありません。")
         case .snowDepth: String(localized: "積雪の深さです。色の数値はセンチメートルです。")
         }
     }
@@ -203,6 +300,7 @@ enum ExtraMap: String, Sendable {
     var source: String {
         switch self {
         case .shortRain: "気象庁 降水短時間予報"
+        case .linearRain: "気象庁 線状降水帯予測マップ"
         case .snowDepth: "気象庁 積雪"
         }
     }
@@ -283,6 +381,63 @@ enum DistributionLayer: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Estimated weather, temperature, and sunshine. Tiles are 512px on an even zoom,
+/// and the URL x/y are half of the 256px slippy-map grid. Read from `suikei.properties` on 2026-12-09.
+enum SuikeiLayer: String, CaseIterable, Identifiable, Sendable {
+    case weather
+    case temperature
+    case sunshine
+
+    var id: String { rawValue }
+    static let times = URL(string: "https://www.jma.go.jp/bosai/jmatile/data/suikeikishou/targetTimes.json")!
+    static let root = URL(string: "https://www.jma.go.jp/bosai/jmatile/data/suikeikishou")!
+    static let maximumZoom = 10
+
+    var element: String {
+        switch self {
+        case .weather: "wthr"
+        case .temperature: "temp"
+        case .sunshine: "suns1h"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .weather: String(localized: "推計天気")
+        case .temperature: String(localized: "推計気温")
+        case .sunshine: String(localized: "日照")
+        }
+    }
+
+    var unit: String {
+        switch self {
+        case .weather: ""
+        case .temperature: "°C"
+        case .sunshine: "h"
+        }
+    }
+
+    var caption: String {
+        switch self {
+        case .weather:
+            String(localized: "推計気象分布の天気です。約1km四方の代表値で、晴れ、くもり、雨、雨または雪、雪です。アメダスの観測そのものではありません。")
+        case .temperature:
+            String(localized: "推計気象分布の気温です。色は5℃刻みで、一番濃い色は40℃以上、一番薄い色には凡例の数値がありません。約1km四方の代表値で、アメダスの観測値とは一致しないことがあります。")
+        case .sunshine:
+            String(localized: "推計気象分布の日照時間です。色の単位は時間です。一番下の色には凡例の数値がありません。約1km四方の代表値です。")
+        }
+    }
+
+    var source: String { "気象庁 推計気象分布" }
+
+    func tile(basetime: String, validtime: String, z: Int, x: Int, y: Int) -> URL? {
+        guard basetime.count == 14, validtime.count == 14,
+              basetime.allSatisfy(\.isNumber), validtime.allSatisfy(\.isNumber),
+              (4...Self.maximumZoom).contains(z), z.isMultiple(of: 2), x >= 0, y >= 0 else { return nil }
+        return URL(string: "\(Self.root.absoluteString)/\(basetime)/none/\(validtime)/surf/\(element)/\(z)/\(x)/\(y).png")
+    }
+}
+
 enum RadarParser {
     static func frames(from data: Data, kind: NowcastKind = .rain) -> [RadarFrame] {
         frames(from: data, element: kind.rawValue)
@@ -298,6 +453,14 @@ enum RadarParser {
                   let valid = JMATime.parseUTCKey(validtime) else { return nil }
             return RadarFrame(basetime: basetime, validtime: validtime, valid: valid)
         }
+    }
+
+    /// `targetTimes.json` lists each `sjfcstmap` stamp twice, newest first.
+    static func orderedUnique(from data: Data, element: String) -> [RadarFrame] {
+        var seen = Set<String>()
+        return frames(from: data, element: element)
+            .filter { seen.insert($0.validtime).inserted }
+            .sorted { $0.validtime < $1.validtime }
     }
 
     static func merge(observation: [RadarFrame], forecast: [RadarFrame]) -> [RadarFrame] {
@@ -351,13 +514,23 @@ struct RadarRepository: Sendable {
 
     func extra(_ map: ExtraMap, policy: NetworkPolicy) async throws -> Remote<RadarSequence> {
         let payload = try await http.get(url: map.times, ttl: TTL.radar, policy: policy)
-        let frames = RadarParser.frames(from: payload.data, element: map.element)
+        let frames = map == .linearRain
+            ? RadarParser.orderedUnique(from: payload.data, element: map.element)
+            : RadarParser.frames(from: payload.data, element: map.element)
         guard !frames.isEmpty else { throw HTTPFailure.invalidResponse }
         return Remote(value: RadarSequence(frames: frames, fetchedAt: payload.fetchedAt), stale: payload.stale)
     }
 
     func distribution(_ layer: DistributionLayer, policy: NetworkPolicy) async throws -> Remote<RadarSequence> {
         let payload = try await http.get(url: DistributionLayer.times, ttl: TTL.radar, policy: policy)
+        let frames = RadarParser.frames(from: payload.data, element: layer.element)
+            .sorted { $0.validtime < $1.validtime }
+        guard !frames.isEmpty else { throw HTTPFailure.invalidResponse }
+        return Remote(value: RadarSequence(frames: frames, fetchedAt: payload.fetchedAt), stale: payload.stale)
+    }
+
+    func estimate(_ layer: SuikeiLayer, policy: NetworkPolicy) async throws -> Remote<RadarSequence> {
+        let payload = try await http.get(url: SuikeiLayer.times, ttl: TTL.radar, policy: policy)
         let frames = RadarParser.frames(from: payload.data, element: layer.element)
             .sorted { $0.validtime < $1.validtime }
         guard !frames.isEmpty else { throw HTTPFailure.invalidResponse }
@@ -407,37 +580,42 @@ final class RainRadarOverlay: MKTileOverlay {
     let frameID: String
 
     convenience init(frame: RadarFrame, kind: NowcastKind = .rain) {
-        self.init(frame: frame, root: RadarTiles.root, element: kind.rawValue, maximumZoom: kind.maximumZoom)
+        self.init(frame: frame, root: RadarTiles.root, element: kind.rawValue, nativeZoom: kind.maximumZoom, displayZoom: 14, doubled: false)
     }
 
-    init(frame: RadarFrame, root: URL, element: String, maximumZoom: Int) {
+    init(frame: RadarFrame, root: URL, element: String, nativeZoom: Int, displayZoom: Int, doubled: Bool) {
         frameID = "\(element)-\(frame.id)"
         self.frame = frame
         self.root = root
         self.element = element
+        self.nativeZoom = nativeZoom
+        self.doubled = doubled
         super.init(urlTemplate: nil)
         canReplaceMapContent = false
         minimumZ = 4
-        maximumZ = maximumZoom
+        maximumZ = displayZoom
         tileSize = CGSize(width: 256, height: 256)
     }
 
     private let frame: RadarFrame
     private let root: URL
     private let element: String
+    private let nativeZoom: Int
+    private let doubled: Bool
 
     override func url(forTilePath path: MKTileOverlayPath) -> URL {
         guard frame.basetime.count == 14, frame.validtime.count == 14,
-              (minimumZ...maximumZ).contains(path.z), path.x >= 0, path.y >= 0 else {
+              let slice = RadarZoom.slice(z: path.z, x: path.x, y: path.y, maxNativeZoom: nativeZoom, doubled: doubled) else {
             return RadarTiles.root
         }
-        return URL(string: "\(root.absoluteString)/\(frame.basetime)/none/\(frame.validtime)/surf/\(element)/\(path.z)/\(path.x)/\(path.y).png")
+        return URL(string: "\(root.absoluteString)/\(frame.basetime)/none/\(frame.validtime)/surf/\(element)/\(slice.z)/\(slice.x)/\(slice.y).png")
             ?? RadarTiles.root
     }
 
     override func loadTile(at path: MKTileOverlayPath, result: @escaping (Data?, Error?) -> Void) {
         let url = url(forTilePath: path)
-        guard url != RadarTiles.root else {
+        guard url != RadarTiles.root,
+              let slice = RadarZoom.slice(z: path.z, x: path.x, y: path.y, maxNativeZoom: nativeZoom, doubled: doubled) else {
             result(nil, nil)
             return
         }
@@ -448,7 +626,11 @@ final class RainRadarOverlay: MKTileOverlay {
                 result(nil, nil)
                 return
             }
-            result(data, error)
+            guard let data, data.starts(with: Data([0x89, 0x50, 0x4E, 0x47])) else {
+                result(nil, error)
+                return
+            }
+            result(RadarTileImage.png(from: data, slice: slice) ?? data, nil)
         }.resume()
     }
 }

@@ -52,14 +52,16 @@ bosai の JSON は、気象庁サイト向けの配信であり、第三者向�
 | 官署・地域名 | `area.json`（58 官署。北海道は複数、鹿児島は 460100 と 460040、沖縄は 471000–474000） |
 | 警報 | `warning/{office}.json` |
 | 雨雲の時刻 | `jmatile/data/nowc/targetTimes_N1.json` と `targetTimes_N2.json`。時刻は UTC |
-| 雨雲タイル | `jmatile/data/nowc/{basetime}/none/{validtime}/surf/hrpns/{z}/{x}/{y}.png`。ズーム 4–10 |
+| 雨雲タイル | `jmatile/data/nowc/{basetime}/none/{validtime}/surf/hrpns/{z}/{x}/{y}.png`。画素があるのは偶数ズーム 4、6、8、10。奇数と 11–14 は親タイルを拡大 |
 | 雷・竜巻の時刻 | `jmatile/data/nowc/targetTimes_N3.json`。`thns`（雷活動度）と `trns`（竜巻発生確度）の行だけ |
-| 雷・竜巻タイル | 雨雲と同じパスで要素が `thns` または `trns`。ズーム 4–9。`liden` は使わない |
-| 降水短時間 | `jmatile/data/rasrf/targetTimes.json` と `jmatile/data/rasrf/{basetime}/none/{validtime}/surf/rasrf/{z}/{x}/{y}.png`。ズーム 4–10 |
-| 積雪の深さ | `jmatile/data/snow/targetTimes.json` と `jmatile/data/snow/{basetime}/none/{validtime}/surf/snowd/{z}/{x}/{y}.png`。ズーム 4–10。`snowf03h` は使わない |
-| 天気分布予報 | `jmatile/data/wdist/targetTimes.json` と `jmatile/data/wdist/{basetime}/none/{validtime}/surf/{要素}/{z}/{x}/{y}.png`。要素は `wm` `temp` `r3` `s3` `max_temp` `min_temp`。ズーム 4–10。`*_nd` と `*_point` は使わない |
+| 雷・竜巻タイル | 雨雲と同じパスで要素が `thns` または `trns`。実タイルは偶数ズームで、ネイティブ最大は 9。`liden` は使わない |
+| 降水短時間 | `jmatile/data/rasrf/targetTimes.json` と `jmatile/data/rasrf/{basetime}/none/{validtime}/surf/rasrf/{z}/{x}/{y}.png`。偶数ズーム 4–10。表示は 14 まで親タイルを拡大 |
+| 線状降水帯予測マップ | 同じ `targetTimes.json` の `sjfcstmap` 行と `rasrf/{basetime}/none/{validtime}/surf/sjfcstmap/{z}/{x}/{y}.png`。同じ時刻の重複は除く。偶数ズーム 4–10。表示は 14 まで親タイルを拡大 |
+| 積雪の深さ | `jmatile/data/snow/targetTimes.json` と `jmatile/data/snow/{basetime}/none/{validtime}/surf/snowd/{z}/{x}/{y}.png`。偶数ズーム 4–10。表示は 14 まで親タイルを拡大。`snowf03h` は使わない |
+| 推計気象分布 | `jmatile/data/suikeikishou/targetTimes.json` と `suikeikishou/{basetime}/none/{validtime}/surf/{要素}/{z}/{x}/{y}.png`。要素は `wthr` `temp` `suns1h`。タイルは 512px。URL の x y は偶数ズームの 256px 格子を半分にしたもの |
+| 天気分布予報 | `jmatile/data/wdist/targetTimes.json` と `jmatile/data/wdist/{basetime}/none/{validtime}/surf/{要素}/{z}/{x}/{y}.png`。要素は `wm` `temp` `r3` `s3` `max_temp` `min_temp`。偶数ズーム 4–10。表示は 11 まで親タイルを拡大。`*_nd` と `*_point` は使わない |
 | ひまわり | `himawari/data/satimg/targetTimes_jp.json` と `satimg/{time}/jp/{time}/<band>/6/{x}/{y}.jpg`。band は `B13/TBB`、`B03/ALBD`、`REP/ETC`。ズーム 6 のみ |
-| 天気図 | `weather_map/data/list.json` の `near.now` 末尾と `weather_map/data/png/{filename}` |
+| 天気図 | `weather_map/data/list.json` の `near.now`、`near.ft24`、`near.ft48` の各末尾と `weather_map/data/png/{filename}`。基準時刻は `_MET` 直前の UTC。予想の表示時刻はその UTC に 24 時間または 48 時間を足す。アジア、白黒、高層は使わない |
 | 警報級の可能性 | `probability/data/probability/{office}.json`。「警報級」を含む区分だけ |
 | 季節予報 | `season/data/P1M/010000.json`、`P3M/010000.json`、`P6M/010000.json`。全国の原文だけ |
 | 黄砂 | `https://www.data.jma.go.jp/env/kosa/fcst/list_js/s_jpjp_list.js` と `img/surf/jp/{YYYYMMDDHHNN}_kosafcst-s_jp_jp.png` |
@@ -76,4 +78,4 @@ bosai の JSON は、気象庁サイト向けの配信であり、第三者向�
 
 ## このアプリが作らないもの
 
-独自の予報、警報文の書き換え、欠測の 0 埋め、未知の天気コードの言葉への置き換え、です。雨雲は確認した `hrpns`、雷は `thns`、竜巻は `trns`、降水短時間は `rasrf`、積雪深は `snowd` です。ひまわりは確認した3バンドです。天気分布予報は、凡例とタイルの色が一致した `wm` `temp` `r3` `s3` `max_temp` `min_temp` だけです。
+独自の予報、警報文の書き換え、欠測の 0 埋め、未知の天気コードの言葉への置き換え、です。雨雲は確認した `hrpns`、雷は `thns`、竜巻は `trns`、降水短時間は `rasrf`、線状降水帯予測マップは `sjfcstmap`、積雪深は `snowd` です。ひまわりは確認した3バンドです。天気分布予報は、凡例とタイルの色が一致した `wm` `temp` `r3` `s3` `max_temp` `min_temp` だけです。線状降水帯の発生を示す楕円は出していません。

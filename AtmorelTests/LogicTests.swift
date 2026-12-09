@@ -1,4 +1,5 @@
 import SwiftData
+import UIKit
 import XCTest
 @testable import Atmorel
 
@@ -137,6 +138,31 @@ final class LogicTests: XCTestCase {
         XCTAssertEqual(picked.reference, JMATime.parseUTCKey("20261208120000"))
         XCTAssertNil(WeatherChartParser.latestJapanColor(from: Data("[]".utf8)))
         XCTAssertNil(WeatherChartParser.latestJapanColor(from: Data("{\"near\":{\"now\":[\"../secret.png\"]}}".utf8)))
+    }
+
+    func testForecastChartsAddADayOrTwoToTheReference() throws {
+        let json = """
+        {"near":{"now":["older.png","20261209051030_0_Z__C_010000_20261209030000_MET_x.png"],"ft24":["old.png","20261208190300_0_Z__C_010000_20261208120000_MET_JCIfsas24.png"],"ft48":["20261208192200_0_Z__C_010000_20261208120000_MET_JCIfsas48.png"]}}
+        """.data(using: .utf8)!
+        let picks = WeatherChartParser.japanColor(from: json)
+        XCTAssertEqual(picks.map(\.kind), [.analysis, .forecast24, .forecast48])
+        XCTAssertEqual(picks.map(\.filename), [
+            "20261209051030_0_Z__C_010000_20261209030000_MET_x.png",
+            "20261208190300_0_Z__C_010000_20261208120000_MET_JCIfsas24.png",
+            "20261208192200_0_Z__C_010000_20261208120000_MET_JCIfsas48.png"
+        ])
+        let reference = try XCTUnwrap(JMATime.parseUTCKey("20261208120000"))
+        let day = SurfaceChart(image: Data(), reference: reference, filename: picks[1].filename, kind: .forecast24)
+        let two = SurfaceChart(image: Data(), reference: reference, filename: picks[2].filename, kind: .forecast48)
+        XCTAssertEqual(day.valid, JMATime.parseUTCKey("20261209120000"))
+        XCTAssertEqual(two.valid, JMATime.parseUTCKey("20261210120000"))
+        let analysis = SurfaceChart(image: Data(), reference: reference, filename: "a.png", kind: .analysis)
+        XCTAssertEqual(analysis.valid, reference)
+        let unsafe = """
+        {"near":{"now":["kept.png"],"ft24":["also.png","../secret.png"],"ft48":["nested/hidden.png"]}}
+        """.data(using: .utf8)!
+        XCTAssertEqual(WeatherChartParser.japanColor(from: unsafe).map(\.kind), [.analysis])
+        XCTAssertTrue(WeatherChartParser.japanColor(from: Data("[]".utf8)).isEmpty)
     }
 
     func testSeasonBulletinKeepsNationalText() throws {
@@ -572,6 +598,89 @@ final class LogicTests: XCTestCase {
             "https://www.jma.go.jp/bosai/jmatile/data/nowc/20261208123500/none/20261208124000/surf/hrpns/8/227/100.png"
         )
         XCTAssertNil(RadarTiles.tile(basetime: "bad", validtime: "20261208124000", z: 8, x: 1, y: 1))
+        XCTAssertEqual(
+            RadarZoom.native(z: 7, x: 113, y: 50, maxNativeZoom: 10),
+            RadarZoom.Native(z: 6, x: 56, y: 25, span: 2)
+        )
+        XCTAssertEqual(
+            RadarZoom.native(z: 8, x: 227, y: 100, maxNativeZoom: 10),
+            RadarZoom.Native(z: 8, x: 227, y: 100, span: 1)
+        )
+        XCTAssertEqual(
+            RadarZoom.native(z: 12, x: 3636, y: 1612, maxNativeZoom: 10),
+            RadarZoom.Native(z: 10, x: 909, y: 403, span: 4)
+        )
+        XCTAssertEqual(
+            RadarZoom.native(z: 9, x: 455, y: 201, maxNativeZoom: 9),
+            RadarZoom.Native(z: 8, x: 227, y: 100, span: 2)
+        )
+        XCTAssertNil(RadarZoom.native(z: 3, x: 1, y: 1, maxNativeZoom: 10))
+        let half = try XCTUnwrap(RadarZoom.slice(z: 6, x: 56, y: 25, maxNativeZoom: 10, doubled: true))
+        XCTAssertEqual(half, RadarZoom.Slice(z: 6, x: 28, y: 12, originX: 0, originY: 256, length: 256))
+        let odd = try XCTUnwrap(RadarZoom.slice(z: 7, x: 113, y: 50, maxNativeZoom: 10, doubled: true))
+        XCTAssertEqual(odd, RadarZoom.Slice(z: 6, x: 28, y: 12, originX: 128, originY: 256, length: 128))
+        let estimateURL = try XCTUnwrap(SuikeiLayer.weather.tile(basetime: "20261209060000", validtime: "20261209060000", z: half.z, x: half.x, y: half.y))
+        XCTAssertEqual(
+            estimateURL.absoluteString,
+            "https://www.jma.go.jp/bosai/jmatile/data/suikeikishou/20261209060000/none/20261209060000/surf/wthr/6/28/12.png"
+        )
+        XCTAssertNil(SuikeiLayer.weather.tile(basetime: "20261209060000", validtime: "20261209060000", z: 7, x: 28, y: 12))
+        let right = try XCTUnwrap(RadarTileImage.png(from: Self.wideImage().pngData()!, slice: half))
+        let leftColor = try XCTUnwrap(Self.pixel(in: right, atX: 128, y: 128))
+        XCTAssertGreaterThan(leftColor.red, 0.8)
+        XCTAssertLessThan(leftColor.blue, 0.2)
+        let cropped = try XCTUnwrap(RadarTileImage.png(
+            from: Self.halfImage().pngData()!,
+            native: RadarZoom.Native(z: 6, x: 0, y: 0, span: 2),
+            x: 1,
+            y: 0
+        ))
+        let color = try XCTUnwrap(Self.pixel(in: cropped, atX: 128, y: 128))
+        XCTAssertGreaterThan(color.blue, 0.8)
+        XCTAssertLessThan(color.red, 0.2)
+    }
+
+    private static func wideImage() -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.opaque = false
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 512, height: 512), format: format)
+        return renderer.image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 256, height: 512))
+            UIColor.blue.setFill()
+            context.fill(CGRect(x: 256, y: 0, width: 256, height: 512))
+        }
+    }
+
+    private static func halfImage() -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.opaque = false
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 256, height: 256), format: format)
+        return renderer.image { context in
+            UIColor.red.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 128, height: 256))
+            UIColor.blue.setFill()
+            context.fill(CGRect(x: 128, y: 0, width: 128, height: 256))
+        }
+    }
+
+    private static func pixel(in data: Data, atX x: Int, y: Int) -> (red: CGFloat, blue: CGFloat)? {
+        guard let image = UIImage(data: data)?.cgImage else { return nil }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        guard let context = CGContext(
+            data: &pixel,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.translateBy(x: -CGFloat(x), y: -CGFloat(y))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        return (CGFloat(pixel[0]) / 255, CGFloat(pixel[2]) / 255)
     }
 
     func testThunderAndTornadoUseTheNamedNowcastTiles() throws {
@@ -621,6 +730,27 @@ final class LogicTests: XCTestCase {
         XCTAssertNil(ExtraMap.shortRain.tile(basetime: "20261208133000", validtime: "20261208133000", z: 3, x: 1, y: 1))
         XCTAssertNil(ExtraMap.shortRain.tile(basetime: "20261208133000", validtime: "20261208133000", z: 11, x: 1, y: 1))
         XCTAssertNil(ExtraMap.snowDepth.tile(basetime: "bad", validtime: "20261208010000", z: 6, x: 1, y: 1))
+    }
+
+    func testLinearRainbandKeepsEachStampOnce() throws {
+        let list = """
+        [{"basetime":"20261209060000","validtime":"20261209060000","elements":["sjfcstmap"]},
+         {"basetime":"20261209055000","validtime":"20261209055000","elements":["sjfcstmap"]},
+         {"basetime":"20261209060000","validtime":"20261209060000","elements":["sjfcstmap"]},
+         {"basetime":"20261209060000","validtime":"20261209210000","elements":["rasrf"]}]
+        """.data(using: .utf8)!
+        let frames = RadarParser.orderedUnique(from: list, element: ExtraMap.linearRain.element)
+        XCTAssertEqual(frames.map(\.validtime), ["20261209055000", "20261209060000"])
+        XCTAssertFalse(frames[0].isForecast)
+        XCTAssertFalse(frames[1].isForecast)
+        XCTAssertTrue(RadarParser.frames(from: list, element: ExtraMap.shortRain.element).allSatisfy(\.isForecast))
+        let tile = try XCTUnwrap(ExtraMap.linearRain.tile(basetime: "20261209060000", validtime: "20261209060000", z: 6, x: 56, y: 25))
+        XCTAssertEqual(
+            tile.absoluteString,
+            "https://www.jma.go.jp/bosai/jmatile/data/rasrf/20261209060000/none/20261209060000/surf/sjfcstmap/6/56/25.png"
+        )
+        XCTAssertNil(ExtraMap.linearRain.tile(basetime: "20261209060000", validtime: "20261209060000", z: 3, x: 1, y: 1))
+        XCTAssertNil(ExtraMap.linearRain.tile(basetime: "20261209060000", validtime: "20261209060000", z: 11, x: 1, y: 1))
     }
 
     func testDistributionForecastKeepsNamedElements() throws {

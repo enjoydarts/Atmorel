@@ -218,23 +218,73 @@ enum WarningProbabilityParser {
     }
 }
 
+enum SurfaceChartKind: String, Equatable, Hashable, Sendable, CaseIterable {
+    case analysis = "実況"
+    case forecast24 = "24時間"
+    case forecast48 = "48時間"
+
+    var slot: String {
+        switch self {
+        case .analysis: "now"
+        case .forecast24: "ft24"
+        case .forecast48: "ft48"
+        }
+    }
+
+    /// Hours the weather-map page adds to the UTC stamp before `_MET`.
+    var hoursAhead: Int {
+        switch self {
+        case .analysis: 0
+        case .forecast24: 24
+        case .forecast48: 48
+        }
+    }
+}
+
+struct SurfaceChartPick: Equatable, Sendable {
+    var filename: String
+    var reference: Date?
+    var kind: SurfaceChartKind
+}
+
 struct SurfaceChart: Equatable, Sendable {
     var image: Data
     var reference: Date?
     var filename: String
+    var kind: SurfaceChartKind
+
+    /// Analysis uses the UTC stamp. A forecast adds 24 or 48 hours, matching the weather-map page.
+    var valid: Date? {
+        reference?.addingTimeInterval(TimeInterval(kind.hoursAhead * 3600))
+    }
+}
+
+struct SurfaceCharts: Equatable, Sendable {
+    var charts: [SurfaceChart]
+    var missing: Int
 }
 
 enum WeatherChartParser {
     /// The last color chart in `near.now`. The reference time is the UTC stamp immediately before `_MET`.
     static func latestJapanColor(from data: Data) -> (filename: String, reference: Date?)? {
+        guard let pick = japanColor(from: data).first(where: { $0.kind == .analysis }) else { return nil }
+        return (pick.filename, pick.reference)
+    }
+
+    /// Last safe color file in `near.now`, `near.ft24`, and `near.ft48`. An unsafe last name drops that slot.
+    static func japanColor(from data: Data) -> [SurfaceChartPick] {
         guard let root = JSONValue.object(data),
-              let near = root["near"] as? [String: Any],
-              let names = near["now"] as? [String],
-              let filename = names.last,
-              filename.hasSuffix(".png"),
-              !filename.contains("/"),
-              !filename.contains("..") else { return nil }
-        return (filename, reference(in: filename))
+              let near = root["near"] as? [String: Any] else { return [] }
+        return SurfaceChartKind.allCases.compactMap { kind in
+            guard let names = near[kind.slot] as? [String],
+                  let filename = names.last,
+                  isSafePNG(filename) else { return nil }
+            return SurfaceChartPick(filename: filename, reference: reference(in: filename), kind: kind)
+        }
+    }
+
+    private static func isSafePNG(_ filename: String) -> Bool {
+        filename.hasSuffix(".png") && !filename.contains("/") && !filename.contains("..")
     }
 
     static func reference(in filename: String) -> Date? {
