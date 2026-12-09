@@ -33,6 +33,93 @@ enum TyphoonParser {
         }
         return nil
     }
+
+    /// Past positions from `pastTracks.json`. `count` is how many `trackN` objects to read.
+    /// `preTyphoon` is the track before it was named a typhoon. Points have no time or intensity.
+    static func routes(from data: Data) -> TyphoonRoutes? {
+        guard let rows = try? JSONSerialization.jsonObject(with: data) as? [Any] else { return nil }
+        var routes: [TyphoonRoute] = []
+        var unread = 0
+        for row in rows {
+            guard let object = row as? [String: Any],
+                  let cyclone = JSONValue.text(object["tropicalCyclone"]), !cyclone.isEmpty,
+                  let count = JSONValue.integer(object["count"]), count > 0 else {
+                unread += 1
+                continue
+            }
+            var lines: [TyphoonLine] = []
+            var missingTrack = false
+            for index in 1...count {
+                guard let track = object["track\(index)"] as? [String: Any] else {
+                    missingTrack = true
+                    continue
+                }
+                lines.append(contentsOf: segments(in: track, index: index))
+            }
+            if missingTrack { unread += 1 }
+            guard !lines.isEmpty else {
+                if !missingTrack { unread += 1 }
+                continue
+            }
+            routes.append(TyphoonRoute(cyclone: cyclone, number: numberText(object["typhoonNumber"]), lines: lines))
+        }
+        routes.sort { lhs, rhs in
+            switch (lhs.number, rhs.number) {
+            case let (left?, right?): left < right
+            case (_?, nil): true
+            case (nil, _?): false
+            case (nil, nil): lhs.cyclone < rhs.cyclone
+            }
+        }
+        return TyphoonRoutes(routes: routes, unreadCount: unread, isEmptyList: rows.isEmpty)
+    }
+
+    private static func segments(in track: [String: Any], index: Int) -> [TyphoonLine] {
+        var lines: [TyphoonLine] = []
+        for stage in TyphoonStage.allCases {
+            let points = (track[stage.rawValue] as? [Any] ?? []).compactMap(point)
+            guard points.count >= 2 else { continue }
+            lines.append(TyphoonLine(track: index, stage: stage, points: points))
+        }
+        return lines
+    }
+
+    private static func point(_ value: Any) -> TyphoonPoint? {
+        guard let pair = value as? [Any], pair.count == 2,
+              let latitude = JSONValue.number(pair[0]), let longitude = JSONValue.number(pair[1]),
+              (-90...90).contains(latitude), (-180...180).contains(longitude) else { return nil }
+        return TyphoonPoint(latitude: latitude, longitude: longitude)
+    }
+}
+
+struct TyphoonPoint: Equatable, Sendable {
+    var latitude: Double
+    var longitude: Double
+}
+
+enum TyphoonStage: String, CaseIterable, Equatable, Sendable {
+    case preTyphoon
+    case typhoon
+}
+
+struct TyphoonLine: Equatable, Sendable {
+    var track: Int
+    var stage: TyphoonStage
+    var points: [TyphoonPoint]
+    var id: String { "\(track)-\(stage.rawValue)" }
+}
+
+struct TyphoonRoute: Equatable, Sendable, Identifiable {
+    var cyclone: String
+    var number: String?
+    var lines: [TyphoonLine]
+    var id: String { cyclone }
+}
+
+struct TyphoonRoutes: Equatable, Sendable {
+    var routes: [TyphoonRoute]
+    var unreadCount: Int
+    var isEmptyList: Bool
 }
 
 struct WarningProbabilityLine: Equatable, Sendable, Identifiable {

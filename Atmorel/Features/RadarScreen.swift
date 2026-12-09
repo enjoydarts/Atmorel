@@ -11,6 +11,7 @@ struct RadarScreen: View {
     @State private var tornadoSequence: RadarSequence?
     @State private var shortRainSequence: RadarSequence?
     @State private var snowSequence: RadarSequence?
+    @State private var distributionSequences: [DistributionLayer: RadarSequence] = [:]
     @State private var index = 0
     @State private var playing = false
     @State private var failure: String?
@@ -51,6 +52,11 @@ struct RadarScreen: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(.leading, 12)
                     .padding(.top, 8)
+            } else if let kind = layer.distribution {
+                distributionLegend(kind)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(.leading, 12)
+                    .padding(.top, 8)
             } else {
                 Text(band.caption)
                     .font(.caption)
@@ -83,6 +89,14 @@ struct RadarScreen: View {
                 Task { await loadExtra(.shortRain, force: false) }
             case .snow where snowSequence == nil:
                 Task { await loadExtra(.snowDepth, force: false) }
+            case .weather, .temperature, .rain3h, .snow3h, .high, .low:
+                if let kind = new.distribution {
+                    if distributionSequences[kind] == nil {
+                        Task { await loadDistribution(kind, force: false) }
+                    } else if let stored = distributionSequences[kind] {
+                        index = stored.openingIndex
+                    }
+                }
             case .rain:
                 if let sequence { index = min(index, max(sequence.frames.count - 1, 0)) }
             case .thunder:
@@ -106,6 +120,8 @@ struct RadarScreen: View {
         case .tornado: tornadoSequence
         case .shortRain: shortRainSequence
         case .snow: snowSequence
+        case .weather, .temperature, .rain3h, .snow3h, .high, .low:
+            layer.distribution.flatMap { distributionSequences[$0] }
         case .satellite: nil
         }
     }
@@ -260,6 +276,9 @@ struct RadarScreen: View {
             if loading && snowSequence == nil && layer == .snow {
                 ProgressView("積雪を取得しています")
             }
+            if let kind = layer.distribution, loading, distributionSequences[kind] == nil {
+                ProgressView("天気分布予報を取得しています")
+            }
             if loading && satelliteFrames.isEmpty && layer == .satellite {
                 ProgressView("ひまわりを取得しています")
             }
@@ -272,6 +291,8 @@ struct RadarScreen: View {
                         case .tornado: await loadActivity(.tornado, force: true)
                         case .shortRain: await loadExtra(.shortRain, force: true)
                         case .snow: await loadExtra(.snowDepth, force: true)
+                        case .weather, .temperature, .rain3h, .snow3h, .high, .low:
+                            if let kind = layer.distribution { await loadDistribution(kind, force: true) }
                         case .satellite: await loadSatellite(true)
                         }
                     }
@@ -412,6 +433,54 @@ struct RadarScreen: View {
         }
     }
 
+    private func loadDistribution(_ kind: DistributionLayer, force: Bool) async {
+        loading = true
+        defer { loading = false }
+        let policy = services.paths.policy(reload: force, wifiOnly: preferences.wifiOnly)
+        do {
+            let remote = try await services.radar.distribution(kind, policy: policy)
+            distributionSequences[kind] = remote.value
+            stale = remote.stale
+            failure = nil
+            if layer.distribution == kind { index = remote.value.openingIndex }
+        } catch {
+            let message = UserMessage.describe(error)
+            if !message.isEmpty, layer.distribution == kind { failure = message }
+        }
+    }
+
+    private func distributionLegend(_ kind: DistributionLayer) -> some View {
+        let rows = DistributionSwatches.rows(kind)
+        return VStack(alignment: .leading, spacing: 2) {
+            if !kind.unit.isEmpty {
+                Text(kind.unit)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Palette.text)
+            }
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(row.1)
+                        .frame(width: 14, height: 8)
+                    if !row.0.isEmpty {
+                        Text(row.0)
+                            .font(.caption2)
+                            .foregroundStyle(Palette.text)
+                    }
+                }
+            }
+            Text(kind.caption)
+                .font(.caption2)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 168, alignment: .leading)
+        }
+        .padding(8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(kind.caption)
+    }
+
     private func loadSatellite(_ force: Bool) async {
         loading = true
         defer { loading = false }
@@ -443,6 +512,7 @@ struct RadarScreen: View {
 
 private enum RadarLayer: String, CaseIterable, Identifiable {
     case rain, thunder, tornado, shortRain, snow, satellite
+    case weather, temperature, rain3h, snow3h, high, low
     var id: String { rawValue }
 
     var title: String {
@@ -453,6 +523,8 @@ private enum RadarLayer: String, CaseIterable, Identifiable {
         case .shortRain: ExtraMap.shortRain.title
         case .snow: ExtraMap.snowDepth.title
         case .satellite: String(localized: "衛星")
+        case .weather, .temperature, .rain3h, .snow3h, .high, .low:
+            distribution?.title ?? ""
         }
     }
 
@@ -460,7 +532,7 @@ private enum RadarLayer: String, CaseIterable, Identifiable {
         switch self {
         case .thunder: .thunder
         case .tornado: .tornado
-        case .rain, .shortRain, .snow, .satellite: .rain
+        case .rain, .shortRain, .snow, .satellite, .weather, .temperature, .rain3h, .snow3h, .high, .low: .rain
         }
     }
 
@@ -472,12 +544,39 @@ private enum RadarLayer: String, CaseIterable, Identifiable {
         }
     }
 
-    var tileRoot: URL { extra?.root ?? RadarTiles.root }
-    var tileElement: String { extra?.element ?? kind.rawValue }
-    var tileZoom: Int { extra?.maximumZoom ?? kind.maximumZoom }
+    var distribution: DistributionLayer? {
+        switch self {
+        case .weather: .weather
+        case .temperature: .temperature
+        case .rain3h: .rain
+        case .snow3h: .snow
+        case .high: .high
+        case .low: .low
+        default: nil
+        }
+    }
+
+    var tileRoot: URL {
+        if let extra { return extra.root }
+        if distribution != nil { return DistributionLayer.root }
+        return RadarTiles.root
+    }
+
+    var tileElement: String {
+        if let extra { return extra.element }
+        if let distribution { return distribution.element }
+        return kind.rawValue
+    }
+
+    var tileZoom: Int {
+        if let extra { return extra.maximumZoom }
+        if distribution != nil { return DistributionLayer.maximumZoom }
+        return kind.maximumZoom
+    }
 
     var source: String {
         if let extra { return extra.source }
+        if let distribution { return distribution.source }
         if self == .satellite { return SatelliteBand.infrared.source }
         return kind.source
     }
@@ -486,6 +585,7 @@ private enum RadarLayer: String, CaseIterable, Identifiable {
         switch self {
         case .shortRain: OfficialLinks.shortRain
         case .snow: OfficialLinks.snow
+        case .weather, .temperature, .rain3h, .snow3h, .high, .low: OfficialLinks.distribution
         default: OfficialLinks.nowcast
         }
     }
@@ -494,6 +594,7 @@ private enum RadarLayer: String, CaseIterable, Identifiable {
         switch self {
         case .shortRain: String(localized: "気象庁の降水短時間予報")
         case .snow: String(localized: "気象庁の積雪")
+        case .weather, .temperature, .rain3h, .snow3h, .high, .low: String(localized: "気象庁の天気分布予報")
         default: String(localized: "気象庁の雨雲ページ")
         }
     }
@@ -505,6 +606,54 @@ private enum RadarLayer: String, CaseIterable, Identifiable {
         case .shortRain: String(localized: "降水短時間予報の時刻")
         case .snow: String(localized: "積雪の時刻")
         case .satellite: String(localized: "ひまわりの時刻")
+        case .weather, .temperature, .rain3h, .snow3h, .high, .low: String(localized: "天気分布予報の時刻")
+        }
+    }
+}
+
+private enum DistributionSwatches {
+    static func rows(_ kind: DistributionLayer) -> [(String, Color)] {
+        switch kind {
+        case .weather:
+            [
+                ("晴れ", Color(red: 1, green: 170 / 255, blue: 0)),
+                ("くもり", Color(red: 170 / 255, green: 170 / 255, blue: 170 / 255)),
+                ("雨", Color(red: 0, green: 65 / 255, blue: 1)),
+                ("雨または雪", Color(red: 160 / 255, green: 210 / 255, blue: 1)),
+                ("雪", Color(red: 242 / 255, green: 242 / 255, blue: 1))
+            ]
+        case .temperature, .high, .low:
+            [
+                ("40", Color(red: 80 / 255, green: 0, blue: 46 / 255)),
+                ("35", Color(red: 180 / 255, green: 0, blue: 104 / 255)),
+                ("30", Color(red: 1, green: 40 / 255, blue: 0)),
+                ("25", Color(red: 1, green: 153 / 255, blue: 0)),
+                ("20", Color(red: 250 / 255, green: 245 / 255, blue: 0)),
+                ("15", Color(red: 1, green: 1, blue: 150 / 255)),
+                ("10", Color(red: 1, green: 1, blue: 240 / 255)),
+                ("5", Color(red: 185 / 255, green: 235 / 255, blue: 1)),
+                ("0", Color(red: 0, green: 150 / 255, blue: 1)),
+                ("-5", Color(red: 0, green: 65 / 255, blue: 1)),
+                ("-10", Color(red: 0, green: 32 / 255, blue: 128 / 255)),
+                ("-15", Color(red: 77 / 255, green: 68 / 255, blue: 113 / 255)),
+                ("-20", Color(red: 119 / 255, green: 111 / 255, blue: 164 / 255)),
+                ("-25", Color(red: 168 / 255, green: 163 / 255, blue: 197 / 255)),
+                ("", Color(red: 216 / 255, green: 214 / 255, blue: 228 / 255))
+            ]
+        case .rain:
+            [
+                ("20", Color(red: 1, green: 153 / 255, blue: 0)),
+                ("15", Color(red: 1, green: 245 / 255, blue: 0)),
+                ("10", Color(red: 0, green: 65 / 255, blue: 1)),
+                ("5", Color(red: 33 / 255, green: 140 / 255, blue: 1)),
+                ("1", Color(red: 160 / 255, green: 210 / 255, blue: 1))
+            ]
+        case .snow:
+            [
+                ("6", Color(red: 0, green: 65 / 255, blue: 1)),
+                ("3", Color(red: 33 / 255, green: 140 / 255, blue: 1)),
+                ("1", Color(red: 160 / 255, green: 210 / 255, blue: 1))
+            ]
         }
     }
 }

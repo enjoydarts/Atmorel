@@ -195,6 +195,13 @@ struct OverviewRepository: Sendable {
         return Remote(value: status, stale: payload.stale)
     }
 
+    func typhoonRoutes(policy: NetworkPolicy) async throws -> Remote<TyphoonRoutes> {
+        let url = URL(string: "https://www.jma.go.jp/bosai/typhoon/data/pastTracks.json")!
+        let payload = try await http.get(url: url, ttl: TTL.overview, policy: policy)
+        guard let routes = TyphoonParser.routes(from: payload.data) else { throw HTTPFailure.invalidResponse }
+        return Remote(value: routes, stale: payload.stale)
+    }
+
     func warningChances(officeCode: String, policy: NetworkPolicy, now: Date = Date()) async throws -> Remote<WarningProbabilityBulletin> {
         async let namesPayload = http.get(url: URL(string: "https://www.jma.go.jp/bosai/common/const/area.json")!, ttl: TTL.catalog, policy: policy)
         let url = URL(string: "https://www.jma.go.jp/bosai/probability/data/probability/\(officeCode).json")!

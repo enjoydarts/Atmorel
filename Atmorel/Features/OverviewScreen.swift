@@ -1,3 +1,4 @@
+import MapKit
 import SwiftUI
 import UIKit
 
@@ -7,6 +8,7 @@ final class OverviewModel {
     var article: LoadPhase<OverviewArticle> = .idle
     var table: LoadPhase<OfficeForecast> = .idle
     var typhoon: LoadPhase<TyphoonStatus> = .idle
+    var routes: LoadPhase<TyphoonRoutes> = .idle
     var chances: LoadPhase<WarningProbabilityBulletin> = .idle
     var chart: LoadPhase<SurfaceChart> = .idle
     var seasons: LoadPhase<SeasonReport> = .idle
@@ -40,11 +42,12 @@ final class OverviewModel {
         async let articleJob: Void = loadArticle(services: services, policy: policy)
         async let tableJob: Void = loadTable(services: services, policy: policy)
         async let typhoonJob: Void = loadTyphoon(services: services, policy: policy)
+        async let routeJob: Void = loadRoutes(services: services, policy: policy)
         async let chanceJob: Void = loadChances(services: services, policy: policy)
         async let chartJob: Void = loadChart(services: services, policy: policy)
         async let seasonJob: Void = loadSeasons(services: services, policy: policy)
         async let dustJob: Void = loadDust(services: services, policy: policy)
-        _ = await (articleJob, tableJob, typhoonJob, chanceJob, chartJob, seasonJob, dustJob)
+        _ = await (articleJob, tableJob, typhoonJob, routeJob, chanceJob, chartJob, seasonJob, dustJob)
     }
 
     private func loadArticle(services: AppServices, policy: NetworkPolicy) async {
@@ -128,6 +131,18 @@ final class OverviewModel {
         } catch {
             let message = UserMessage.describe(error)
             if !message.isEmpty { typhoon = .failed(message, stale: previous) }
+        }
+    }
+
+    private func loadRoutes(services: AppServices, policy: NetworkPolicy) async {
+        let previous = routes.value
+        do {
+            let remote = try await services.overviews.typhoonRoutes(policy: policy)
+            guard !Task.isCancelled else { return }
+            routes = .loaded(remote.value, fetchedAt: Date(), stale: remote.stale)
+        } catch {
+            let message = UserMessage.describe(error)
+            if !message.isEmpty { routes = .failed(message, stale: previous) }
         }
     }
 }
@@ -279,17 +294,92 @@ struct OverviewScreen: View {
                             Text(verbatim: "番号を読めない発表が \(status.unreadCount) 件あります。")
                                 .font(.subheadline)
                         }
-                        Text("経路や階級は、この応答では確認できていないので出していません。")
+                        Text("対象一覧に、階級と予報円はありません。")
                             .font(.caption)
                             .foregroundStyle(Palette.secondary)
                     }
                 }
+                routeMap
                 Link(destination: OfficialLinks.typhoon) {
                     Label("気象庁の台風情報", systemImage: "arrow.up.right.square")
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 }
             }
         }
+    }
+
+    private var routeMap: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            switch model.routes {
+            case .idle, .loading:
+                ProgressView("過去の経路を取得しています")
+            case .failed(let message, _):
+                Text(message)
+                Text("取得できないことを、経路なしとは書いていません。")
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondary)
+            case .loaded(let routes, _, _):
+                if routes.isEmptyList {
+                    Text("過去の経路はありません。")
+                        .font(.subheadline)
+                        .foregroundStyle(Palette.secondary)
+                } else if routes.routes.isEmpty {
+                    Text("過去の経路を読めませんでした。")
+                        .font(.subheadline)
+                } else {
+                    Map(initialPosition: .region(routeRegion(routes))) {
+                        ForEach(routes.routes) { route in
+                            ForEach(route.lines, id: \.id) { line in
+                                MapPolyline(coordinates: line.points.map {
+                                    CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
+                                })
+                                .stroke(
+                                    line.stage == .typhoon ? Palette.navy : Palette.secondary,
+                                    style: StrokeStyle(lineWidth: line.stage == .typhoon ? 2.5 : 1.5, dash: line.stage == .preTyphoon ? [5, 4] : [])
+                                )
+                            }
+                        }
+                    }
+                    .mapStyle(.standard(elevation: .flat, pointsOfInterest: .excludingAll))
+                    .frame(height: 240)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(String(localized: "過去の台風の経路。実線は台風になってから、破線はそれより前の位置。"))
+                    Text("過去の経路です。いまの対象とは別の配信です。実線は台風になってからの位置、破線はそれより前です。点の時刻と階級はありません。")
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if routes.unreadCount > 0 {
+                        Text(verbatim: "読めなかった経路が \(routes.unreadCount) 件あります。")
+                            .font(.caption)
+                            .foregroundStyle(Palette.secondary)
+                    }
+                }
+            }
+        }
+    }
+
+    private func routeRegion(_ routes: TyphoonRoutes) -> MKCoordinateRegion {
+        let points = routes.routes.flatMap(\.lines).flatMap(\.points)
+        guard let first = points.first else {
+            return MKCoordinateRegion(
+                center: CLLocationCoordinate2D(latitude: 30, longitude: 140),
+                span: MKCoordinateSpan(latitudeDelta: 30, longitudeDelta: 40)
+            )
+        }
+        let latitudes = points.map(\.latitude)
+        let longitudes = points.map(\.longitude)
+        let minLat = latitudes.min() ?? first.latitude
+        let maxLat = latitudes.max() ?? first.latitude
+        let minLon = longitudes.min() ?? first.longitude
+        let maxLon = longitudes.max() ?? first.longitude
+        return MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
+            span: MKCoordinateSpan(
+                latitudeDelta: max(maxLat - minLat, 4) + 4,
+                longitudeDelta: max(maxLon - minLon, 4) + 4
+            )
+        )
     }
 
     private var chartCard: some View {

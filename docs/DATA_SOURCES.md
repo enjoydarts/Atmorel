@@ -57,11 +57,14 @@ bosai の JSON は、気象庁サイト向けの配信であり、第三者向�
 | 雷・竜巻タイル | 雨雲と同じパスで要素が `thns` または `trns`。ズーム 4–9。`liden` は使わない |
 | 降水短時間 | `jmatile/data/rasrf/targetTimes.json` と `jmatile/data/rasrf/{basetime}/none/{validtime}/surf/rasrf/{z}/{x}/{y}.png`。ズーム 4–10 |
 | 積雪の深さ | `jmatile/data/snow/targetTimes.json` と `jmatile/data/snow/{basetime}/none/{validtime}/surf/snowd/{z}/{x}/{y}.png`。ズーム 4–10。`snowf03h` は使わない |
+| 天気分布予報 | `jmatile/data/wdist/targetTimes.json` と `jmatile/data/wdist/{basetime}/none/{validtime}/surf/{要素}/{z}/{x}/{y}.png`。要素は `wm` `temp` `r3` `s3` `max_temp` `min_temp`。ズーム 4–10。`*_nd` と `*_point` は使わない |
 | ひまわり | `himawari/data/satimg/targetTimes_jp.json` と `satimg/{time}/jp/{time}/<band>/6/{x}/{y}.jpg`。band は `B13/TBB`、`B03/ALBD`、`REP/ETC`。ズーム 6 のみ |
 | 天気図 | `weather_map/data/list.json` の `near.now` 末尾と `weather_map/data/png/{filename}` |
 | 警報級の可能性 | `probability/data/probability/{office}.json`。「警報級」を含む区分だけ |
 | 季節予報 | `season/data/P1M/010000.json`、`P3M/010000.json`、`P6M/010000.json`。全国の原文だけ |
 | 黄砂 | `https://www.data.jma.go.jp/env/kosa/fcst/list_js/s_jpjp_list.js` と `img/surf/jp/{YYYYMMDDHHNN}_kosafcst-s_jp_jp.png` |
+| 台風の対象 | `typhoon/data/targetTc.json`。空配列は対象なし |
+| 台風の過去経路 | `typhoon/data/pastTracks.json`。`track1` からの `preTyphoon` と `typhoon`。緯度、経度。時刻と階級は無い |
 
 確認して 404 だったもの: いくつかの概況コード（`014030`、`470000`、`460000`）、週間概況として試した複数 URL、警報コード定数ファイル、テロップ定数。これらは推測で埋めず、公式ページへのリンクにしています。`010000`、`460000`、`470000` は `area.json` にありません。
 
@@ -73,4 +76,4 @@ bosai の JSON は、気象庁サイト向けの配信であり、第三者向�
 
 ## このアプリが作らないもの
 
-独自の予報、警報文の書き換え、欠測の 0 埋め、未知の天気コードの言葉への置き換え、です。雨雲は確認した `hrpns`、雷は `thns`、竜巻は `trns`、降水短時間は `rasrf`、積雪深は `snowd` です。ひまわりは確認した3バンドです。天気分布予報のタイルは見ましたが、凡例の区分を読む前なので使いません。
+独自の予報、警報文の書き換え、欠測の 0 埋め、未知の天気コードの言葉への置き換え、です。雨雲は確認した `hrpns`、雷は `thns`、竜巻は `trns`、降水短時間は `rasrf`、積雪深は `snowd` です。ひまわりは確認した3バンドです。天気分布予報は、凡例とタイルの色が一致した `wm` `temp` `r3` `s3` `max_temp` `min_temp` だけです。

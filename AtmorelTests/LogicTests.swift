@@ -191,6 +191,30 @@ final class LogicTests: XCTestCase {
         XCTAssertNil(TyphoonParser.status(from: Data("{}".utf8)))
     }
 
+    func testPastTyphoonTracksKeepBothStages() throws {
+        let json = """
+        [{"tropicalCyclone":"TC2601","typhoonNumber":"2601","count":1,"track1":{"preTyphoon":[[8.8,131.7],[9.2,131.5]],"typhoon":[[9.9,128.9]]}},
+         {"tropicalCyclone":"TC2614","typhoonNumber":2614,"count":2,"track1":{"preTyphoon":[[1,120]],"typhoon":[]},"track2":{"typhoon":[[2,121],[3,122]]}},
+         {"tropicalCyclone":"TC2613","typhoonNumber":null,"count":1,"track1":{"preTyphoon":[[10,140],[11,141]],"typhoon":[]}},
+         {"tropicalCyclone":"","count":1},
+         {"tropicalCyclone":"TC9999","count":1,"track1":{"typhoon":[[91,10],[10,10]]}}]
+        """.data(using: .utf8)!
+        let routes = try XCTUnwrap(TyphoonParser.routes(from: json))
+        XCTAssertEqual(routes.routes.map(\.cyclone), ["TC2601", "TC2614", "TC2613"])
+        XCTAssertEqual(routes.routes.map(\.number), ["2601", "2614", nil])
+        let named = routes.routes[0]
+        XCTAssertEqual(named.lines.map(\.stage), [.preTyphoon])
+        XCTAssertEqual(named.lines[0].points.count, 2)
+        let split = routes.routes[1]
+        XCTAssertEqual(split.lines.map(\.track), [2])
+        XCTAssertEqual(split.lines[0].stage, .typhoon)
+        XCTAssertEqual(routes.unreadCount, 2)
+        XCTAssertFalse(routes.isEmptyList)
+        let empty = try XCTUnwrap(TyphoonParser.routes(from: Data("[]".utf8)))
+        XCTAssertTrue(empty.isEmptyList)
+        XCTAssertNil(TyphoonParser.routes(from: Data("{}".utf8)))
+    }
+
     func testOverviewDiffKeepsTheOriginalLines() {
         let changes = TextDiff.changes(before: "そのまま\n雨", after: "そのまま\n晴れ")
         XCTAssertEqual(changes.map(\.line), ["雨", "晴れ"])
@@ -597,6 +621,33 @@ final class LogicTests: XCTestCase {
         XCTAssertNil(ExtraMap.shortRain.tile(basetime: "20261208133000", validtime: "20261208133000", z: 3, x: 1, y: 1))
         XCTAssertNil(ExtraMap.shortRain.tile(basetime: "20261208133000", validtime: "20261208133000", z: 11, x: 1, y: 1))
         XCTAssertNil(ExtraMap.snowDepth.tile(basetime: "bad", validtime: "20261208010000", z: 6, x: 1, y: 1))
+    }
+
+    func testDistributionForecastKeepsNamedElements() throws {
+        let list = """
+        [{"basetime":"20261209020000","validtime":"20261210150000","elements":["wm","temp","r3","s3","wm_nd"]},
+         {"basetime":"20261209020000","validtime":"20261209090000","elements":["max_temp","temp"]},
+         {"basetime":"20261209020000","validtime":"20261210000000","elements":["min_temp","temp_nd"]},
+         {"basetime":"20261209020000","validtime":"20261209030000","elements":["temp"]}]
+        """.data(using: .utf8)!
+        XCTAssertEqual(RadarParser.frames(from: list, element: DistributionLayer.weather.element).map(\.validtime), ["20261210150000"])
+        let temperatures = RadarParser.frames(from: list, element: DistributionLayer.temperature.element)
+        XCTAssertEqual(temperatures.map(\.validtime), ["20261210150000", "20261209090000", "20261209030000"])
+        XCTAssertTrue(temperatures.allSatisfy(\.isForecast))
+        XCTAssertEqual(RadarParser.frames(from: list, element: DistributionLayer.high.element).map(\.validtime), ["20261209090000"])
+        XCTAssertEqual(RadarParser.frames(from: list, element: DistributionLayer.low.element).map(\.validtime), ["20261210000000"])
+        XCTAssertEqual(RadarParser.frames(from: list, element: "temp_nd").map(\.validtime), ["20261210000000"])
+        let tile = try XCTUnwrap(DistributionLayer.weather.tile(basetime: "20261209020000", validtime: "20261210150000", z: 6, x: 56, y: 25))
+        XCTAssertEqual(
+            tile.absoluteString,
+            "https://www.jma.go.jp/bosai/jmatile/data/wdist/20261209020000/none/20261210150000/surf/wm/6/56/25.png"
+        )
+        let high = try XCTUnwrap(DistributionLayer.high.tile(basetime: "20261209020000", validtime: "20261209090000", z: 10, x: 909, y: 402))
+        XCTAssertTrue(high.absoluteString.hasSuffix("/max_temp/10/909/402.png"))
+        XCTAssertNil(DistributionLayer.rain.tile(basetime: "20261209020000", validtime: "20261210150000", z: 11, x: 1, y: 1))
+        XCTAssertNil(DistributionLayer.snow.tile(basetime: "bad", validtime: "20261210150000", z: 6, x: 1, y: 1))
+        let sorted = temperatures.sorted { $0.validtime < $1.validtime }
+        XCTAssertEqual(RadarSequence(frames: sorted, fetchedAt: Date()).openingIndex, 0)
     }
 
     private func place(_ name: String, zone: TimeZone) -> Place {

@@ -16,6 +16,11 @@ struct RadarSequence: Equatable, Sendable {
     var latestObservationIndex: Int {
         frames.lastIndex(where: { !$0.isForecast }) ?? max(frames.count - 1, 0)
     }
+
+    /// Latest observation, or the earliest frame when the list is forecast only.
+    var openingIndex: Int {
+        frames.lastIndex(where: { !$0.isForecast }) ?? 0
+    }
 }
 
 /// Names come from the nowc page's own `nowc.properties` table, read 2026-12-09.
@@ -210,6 +215,74 @@ enum ExtraMap: String, Sendable {
     }
 }
 
+/// Weather-distribution forecast. Element names and legend colors were read from
+/// `wdist.properties` and the normal legend SVGs on 2026-12-09. Tile palettes matched those colors.
+/// `*_nd` masks and `*_point` value labels stay unwired.
+enum DistributionLayer: String, CaseIterable, Identifiable, Sendable {
+    case weather
+    case temperature
+    case rain
+    case snow
+    case high
+    case low
+
+    var id: String { rawValue }
+    static let times = URL(string: "https://www.jma.go.jp/bosai/jmatile/data/wdist/targetTimes.json")!
+    static let root = URL(string: "https://www.jma.go.jp/bosai/jmatile/data/wdist")!
+    static let maximumZoom = 10
+
+    var element: String {
+        switch self {
+        case .weather: "wm"
+        case .temperature: "temp"
+        case .rain: "r3"
+        case .snow: "s3"
+        case .high: "max_temp"
+        case .low: "min_temp"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .weather: String(localized: "天気")
+        case .temperature: String(localized: "気温")
+        case .rain: String(localized: "3時間雨")
+        case .snow: String(localized: "3時間雪")
+        case .high: String(localized: "最高")
+        case .low: String(localized: "最低")
+        }
+    }
+
+    var unit: String {
+        switch self {
+        case .weather: ""
+        case .temperature, .high, .low: "°C"
+        case .rain: "mm/3h"
+        case .snow: "cm/3h"
+        }
+    }
+
+    var caption: String {
+        switch self {
+        case .weather: String(localized: "5km四方の代表的な天気の予報です。実況ではありません。色の無いところは、発表がないか、タイルがありません。")
+        case .temperature: String(localized: "天気分布予報の気温です。実況ではありません。一番濃い色は40℃以上、一番薄い色は−25℃未満です。")
+        case .rain: String(localized: "天気分布予報の3時間降水量です。雨雲ナウキャストとは別の予報です。")
+        case .snow: String(localized: "天気分布予報の3時間降雪量です。")
+        case .high: String(localized: "天気分布予報の日中の最高気温です。実況ではありません。")
+        case .low: String(localized: "天気分布予報の朝の最低気温です。実況ではありません。")
+        }
+    }
+
+    var source: String { "気象庁 天気分布予報" }
+
+    func tile(basetime: String, validtime: String, z: Int, x: Int, y: Int) -> URL? {
+        guard basetime.count == 14, validtime.count == 14,
+              basetime.allSatisfy(\.isNumber), validtime.allSatisfy(\.isNumber),
+              (4...Self.maximumZoom).contains(z), x >= 0, y >= 0 else { return nil }
+        return URL(string: "\(Self.root.absoluteString)/\(basetime)/none/\(validtime)/surf/\(element)/\(z)/\(x)/\(y).png")
+    }
+}
+
 enum RadarParser {
     static func frames(from data: Data, kind: NowcastKind = .rain) -> [RadarFrame] {
         frames(from: data, element: kind.rawValue)
@@ -279,6 +352,14 @@ struct RadarRepository: Sendable {
     func extra(_ map: ExtraMap, policy: NetworkPolicy) async throws -> Remote<RadarSequence> {
         let payload = try await http.get(url: map.times, ttl: TTL.radar, policy: policy)
         let frames = RadarParser.frames(from: payload.data, element: map.element)
+        guard !frames.isEmpty else { throw HTTPFailure.invalidResponse }
+        return Remote(value: RadarSequence(frames: frames, fetchedAt: payload.fetchedAt), stale: payload.stale)
+    }
+
+    func distribution(_ layer: DistributionLayer, policy: NetworkPolicy) async throws -> Remote<RadarSequence> {
+        let payload = try await http.get(url: DistributionLayer.times, ttl: TTL.radar, policy: policy)
+        let frames = RadarParser.frames(from: payload.data, element: layer.element)
+            .sorted { $0.validtime < $1.validtime }
         guard !frames.isEmpty else { throw HTTPFailure.invalidResponse }
         return Remote(value: RadarSequence(frames: frames, fetchedAt: payload.fetchedAt), stale: payload.stale)
     }
