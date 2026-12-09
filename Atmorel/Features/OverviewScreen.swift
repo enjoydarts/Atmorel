@@ -13,6 +13,7 @@ final class OverviewModel {
     var chart: LoadPhase<SurfaceCharts> = .idle
     var chartKind: SurfaceChartKind = .analysis
     var seasons: LoadPhase<SeasonReport> = .idle
+    var twoWeek: LoadPhase<TwoWeekOutlook> = .idle
     var dust: LoadPhase<DustChart> = .idle
     var officeCode: String = ""
 
@@ -47,8 +48,9 @@ final class OverviewModel {
         async let chanceJob: Void = loadChances(services: services, policy: policy)
         async let chartJob: Void = loadChart(services: services, policy: policy)
         async let seasonJob: Void = loadSeasons(services: services, policy: policy)
+        async let twoWeekJob: Void = loadTwoWeek(services: services, policy: policy)
         async let dustJob: Void = loadDust(services: services, policy: policy)
-        _ = await (articleJob, tableJob, typhoonJob, routeJob, chanceJob, chartJob, seasonJob, dustJob)
+        _ = await (articleJob, tableJob, typhoonJob, routeJob, chanceJob, chartJob, seasonJob, twoWeekJob, dustJob)
     }
 
     private func loadArticle(services: AppServices, policy: NetworkPolicy) async {
@@ -96,6 +98,18 @@ final class OverviewModel {
         } catch {
             let message = UserMessage.describe(error)
             if !message.isEmpty { seasons = .failed(message, stale: previous) }
+        }
+    }
+
+    private func loadTwoWeek(services: AppServices, policy: NetworkPolicy) async {
+        let previous = twoWeek.value
+        do {
+            let remote = try await services.overviews.twoWeek(officeCode: officeCode, policy: policy)
+            guard !Task.isCancelled else { return }
+            twoWeek = .loaded(remote.value, fetchedAt: Date(), stale: remote.stale)
+        } catch {
+            let message = UserMessage.describe(error)
+            if !message.isEmpty { twoWeek = .failed(message, stale: previous) }
         }
     }
 
@@ -166,6 +180,7 @@ struct OverviewScreen: View {
                         chartCard
                         dustCard
                         chanceCard
+                        twoWeekCard
                         seasonCard
                     }
                 }
@@ -575,6 +590,148 @@ struct OverviewScreen: View {
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 }
             }
+        }
+    }
+
+    private var twoWeekCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 8) {
+                SectionTitle(title: "２週間気温予報")
+                Text("平均気温が平年と比べてどの区分かです。地方の表に℃は無いので、数値は出していません。")
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                switch model.twoWeek {
+                case .idle, .loading:
+                    ProgressView()
+                case .failed(let message, _):
+                    Text(message)
+                    Text("取得できないことを、予報なしとは書いていません。")
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                case .loaded(let outlook, _, _):
+                    twoWeekBody(outlook)
+                }
+                Text("2週目は、中心の日の前後2日を加えた5日間の平均です。かなり高い・かなり低いは、気象庁のページではその確率が30%以上のときです。1週目は随時更新され、2週目は毎日14時30分の発表で、ページの確認は14時45分以降と書かれています。全国の文章の時刻と、地方ファイルの時刻は別です。")
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Link(destination: OfficialLinks.twoWeek) {
+                    Label("気象庁の２週間気温予報", systemImage: "arrow.up.right.square")
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func twoWeekBody(_ outlook: TwoWeekOutlook) -> some View {
+        if outlook.overviewMissing {
+            Text("全国の文章は取得できませんでした。")
+                .font(.subheadline)
+                .foregroundStyle(Palette.secondary)
+        }
+        ForEach(outlook.notes) { note in
+            VStack(alignment: .leading, spacing: 4) {
+                if !note.office.isEmpty || !note.issuedText.isEmpty {
+                    Text(verbatim: [note.office, note.issuedText].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                }
+                Text(verbatim: note.text)
+                    .font(.body)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        if !outlook.mapped {
+            Text("この官署の地方区分は、確認した対応にありません。")
+                .font(.subheadline)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        ForEach(outlook.regions) { region in
+            twoWeekRegion(region)
+        }
+        if outlook.unreadableRegions > 0 {
+            Text(verbatim: "読めなかった地方が \(outlook.unreadableRegions) 件あります。")
+                .font(.caption)
+                .foregroundStyle(Palette.secondary)
+        }
+    }
+
+    private func twoWeekRegion(_ region: TwoWeekRegion) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(verbatim: region.name)
+                .font(.headline)
+            if let issued = region.issuedAt {
+                Text(verbatim: Clock.dateTime(issued, zone: JMATime.zone))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(Palette.secondary)
+            }
+            if region.hasClass {
+                twoWeekStrip("過去の実況", region.past)
+                twoWeekStrip("1週目の予報（日別）", region.firstWeek)
+                twoWeekStrip("2週目の予報（5日間平均）", region.secondWeek)
+            } else {
+                Text("参照できる区分がありません。")
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func twoWeekStrip(_ title: String, _ days: [TwoWeekDay]) -> some View {
+        Text(title)
+            .font(.caption)
+            .foregroundStyle(Palette.secondary)
+        if days.isEmpty {
+            Text("この期間の区分はありません。")
+                .font(.caption)
+                .foregroundStyle(Palette.secondary)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 8) {
+                    ForEach(days) { day in
+                        twoWeekChip(day)
+                    }
+                }
+            }
+        }
+    }
+
+    private func twoWeekChip(_ day: TwoWeekDay) -> some View {
+        let tint = twoWeekTint(day.level)
+        let ink = day.level.lightInk ? Color.white : Color.black
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: "\(Clock.monthDay(day.date, zone: JMATime.zone)) \(Clock.weekday(day.date, zone: JMATime.zone))")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(Palette.text)
+            Text(verbatim: day.level.word)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ink)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(tint, in: Capsule())
+            if let window = day.window {
+                Text(verbatim: window)
+                    .font(.caption2)
+                    .foregroundStyle(Palette.secondary)
+            }
+        }
+        .frame(minWidth: 76, minHeight: 44, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func twoWeekTint(_ level: TwoWeekLevel) -> Color {
+        switch level {
+        case .veryLow: Color(red: 0 / 255, green: 126 / 255, blue: 255 / 255)
+        case .low: Color(red: 70 / 255, green: 255 / 255, blue: 255 / 255)
+        case .normal: Color(red: 255 / 255, green: 255 / 255, blue: 240 / 255)
+        case .high: Color(red: 255 / 255, green: 153 / 255, blue: 0 / 255)
+        case .veryHigh: Color(red: 255 / 255, green: 26 / 255, blue: 26 / 255)
         }
     }
 

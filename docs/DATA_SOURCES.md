@@ -51,6 +51,7 @@ bosai の JSON は、気象庁サイト向けの配信であり、第三者向�
 | 構造化予報 | `forecast/{office}.json`（短期と週間の 2 要素） |
 | 官署・地域名 | `area.json`（58 官署。北海道は複数、鹿児島は 460100 と 460040、沖縄は 471000–474000） |
 | 警報 | `warning/{office}.json` |
+| 時系列情報 | `warning_timeline/data/{office}.json`。二次細分は `common/const/class20relm.json` の範囲に入る境界を `geojson/class20s/{code}.json` で一つに決める。官署は `area.json` の親。注意以上の危険度だけ。雨量などの数値は使わない |
 | 雨雲の時刻 | `jmatile/data/nowc/targetTimes_N1.json` と `targetTimes_N2.json`。時刻は UTC |
 | 雨雲タイル | `jmatile/data/nowc/{basetime}/none/{validtime}/surf/hrpns/{z}/{x}/{y}.png`。画素があるのは偶数ズーム 4、6、8、10。奇数と 11–14 は親タイルを拡大 |
 | 雷・竜巻の時刻 | `jmatile/data/nowc/targetTimes_N3.json`。`thns`（雷活動度）と `trns`（竜巻発生確度）の行だけ |
@@ -65,6 +66,7 @@ bosai の JSON は、気象庁サイト向けの配信であり、第三者向�
 | 天気図 | `weather_map/data/list.json` の `near.now`、`near.ft24`、`near.ft48` の各末尾と `weather_map/data/png/{filename}`。基準時刻は `_MET` 直前の UTC。予想の表示時刻はその UTC に 24 時間または 48 時間を足す。アジア、白黒、高層は使わない |
 | 警報級の可能性 | `probability/data/probability/{office}.json`。「警報級」を含む区分だけ |
 | 季節予報 | `season/data/P1M/010000.json`、`P3M/010000.json`、`P6M/010000.json`。全国の原文だけ |
+| ２週間気温予報 | `https://www.data.jma.go.jp/cpd/twoweek/data/Latest/overview.json` の原文と、`data/Latest/data_{地方番号}.json` の `elem` 1（平均気温）。区分は凡例の色。平年差の数値と平年値は出さない |
 | 黄砂 | `https://www.data.jma.go.jp/env/kosa/fcst/list_js/s_jpjp_list.js` と `img/surf/jp/{YYYYMMDDHHNN}_kosafcst-s_jp_jp.png` |
 | 台風の対象 | `typhoon/data/targetTc.json`。空配列は対象なし |
 | 台風の過去経路 | `typhoon/data/pastTracks.json`。`track1` からの `preTyphoon` と `typhoon`。緯度、経度。時刻と階級は無い |

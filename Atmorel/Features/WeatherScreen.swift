@@ -6,6 +6,7 @@ final class WeatherModel {
     var forecast: LoadPhase<ForecastBundle> = .idle
     var air: LoadPhase<AirReading> = .idle
     var warnings: LoadPhase<WarningBulletin> = .idle
+    var outlook: LoadPhase<WarningOutlook> = .idle
     var chance: LoadPhase<ForecastBundle> = .idle
     var selectedHour: Date?
 
@@ -14,6 +15,7 @@ final class WeatherModel {
             forecast = .idle
             air = .idle
             warnings = .idle
+            outlook = .idle
             chance = .idle
             return
         }
@@ -25,8 +27,9 @@ final class WeatherModel {
         async let forecastJob: Void = loadForecast(place: place, placeID: placeID, services: services, preferences: preferences, places: places, policy: policy, model: modelID)
         async let airJob: Void = loadAir(place: place, placeID: placeID, services: services, places: places, policy: policy)
         async let warningJob: Void = loadWarningsIfNeeded(place: place, placeID: placeID, services: services, places: places, policy: policy)
+        async let outlookJob: Void = loadOutlookIfNeeded(place: place, placeID: placeID, services: services, places: places, policy: policy)
         async let chanceJob: Void = loadChanceIfNeeded(place: place, placeID: placeID, services: services, places: places, policy: policy, model: modelID)
-        _ = await (forecastJob, airJob, warningJob, chanceJob)
+        _ = await (forecastJob, airJob, warningJob, outlookJob, chanceJob)
     }
 
     private func loadChanceIfNeeded(place: Place, placeID: UUID, services: AppServices, places: PlaceStore, policy: NetworkPolicy, model: String?) async {
@@ -52,6 +55,25 @@ final class WeatherModel {
             await loadWarnings(place: place, placeID: placeID, services: services, places: places, policy: policy)
         } else {
             warnings = .idle
+        }
+    }
+
+    private func loadOutlookIfNeeded(place: Place, placeID: UUID, services: AppServices, places: PlaceStore, policy: NetworkPolicy) async {
+        guard place.isJapan else {
+            outlook = .idle
+            return
+        }
+        let previous = outlook.value
+        if previous == nil { outlook = .loading }
+        do {
+            let remote = try await services.warnings.outlook(place: place, policy: policy)
+            guard !Task.isCancelled, places.selected?.id == placeID else { return }
+            let fetched = remote.value.issuedAt ?? Date()
+            outlook = .loaded(remote.value, fetchedAt: fetched, stale: remote.stale)
+        } catch {
+            guard !Task.isCancelled, places.selected?.id == placeID else { return }
+            let message = UserMessage.describe(error)
+            if !message.isEmpty { outlook = .failed(message, stale: previous) }
         }
     }
 
@@ -279,6 +301,115 @@ struct WeatherScreen: View {
                     .font(.subheadline)
                     .frame(minHeight: 44, alignment: .leading)
             }
+            outlookSection
+        }
+    }
+
+    @ViewBuilder
+    private var outlookSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("明日までの見通し")
+                .font(.title3.weight(.medium))
+                .foregroundStyle(Palette.text)
+                .padding(.top, 12)
+            switch model.outlook {
+            case .idle, .loading:
+                Text("見通しは、取得できるまで「なし」とは書きません。")
+                    .font(.footnote)
+                    .foregroundStyle(Palette.secondary)
+            case .failed(let message, let stale):
+                Text(message).font(.subheadline).foregroundStyle(Palette.text)
+                if let stale { outlookBody(stale) }
+            case .loaded(let outlook, _, _):
+                outlookBody(outlook)
+            }
+            Link(destination: outlookLink) {
+                Text("気象庁の時系列情報を開く")
+                    .font(.subheadline)
+                    .frame(minHeight: 44, alignment: .leading)
+            }
+        }
+    }
+
+    private var outlookLink: URL {
+        if case .loaded(let outlook, _, _) = model.outlook, outlook.identified {
+            return WarningTimeline.pageURL(areaCode: outlook.areaCode)
+        }
+        return OfficialLinks.warningTimeline
+    }
+
+    @ViewBuilder
+    private func outlookBody(_ outlook: WarningOutlook) -> some View {
+        if let issued = outlook.issuedAt, Date().timeIntervalSince(issued) > 24 * 3600 {
+            StaleNotice(text: "この見通しは24時間より前のものです。現在の状況は公式ページで確認してください。")
+        }
+        if outlook.identified, let issued = outlook.issuedAt {
+            let office = outlook.publishingOffice.isEmpty ? "" : "\(outlook.publishingOffice) · "
+            let area = outlook.areaName.isEmpty ? "" : " · \(outlook.areaName)"
+            Text(verbatim: "\(office)\(Clock.dateTime(issued, zone: JMATime.zone))\(area)")
+                .font(.caption)
+                .foregroundStyle(Palette.secondary)
+        }
+        Text("警報・注意報の発表があってもなくても出る予測です。発表中の内容と違うことがあります。")
+            .font(.footnote)
+            .foregroundStyle(Palette.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        if !outlook.identified {
+            Text("この地点の二次細分を一つに定められなかったため、見通しは出していません。")
+                .font(.subheadline)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if !outlook.areaListed || !outlook.sawComparableCode {
+            Text("参照できる見通しがありません。")
+                .font(.subheadline)
+                .foregroundStyle(Palette.secondary)
+        } else if outlook.bands.isEmpty {
+            Text("注意報級以上の見通しはありません。")
+                .font(.subheadline)
+                .foregroundStyle(Palette.secondary)
+        } else {
+            ForEach(outlook.bands) { band in
+                outlookChip(band)
+            }
+        }
+    }
+
+    private func outlookChip(_ band: WarningOutlookBand) -> some View {
+        let tint = outlookTint(band.level)
+        let ink = band.level >= .danger ? Color.white : Color.black
+        return HStack(alignment: .center, spacing: 10) {
+            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                .fill(tint)
+                .frame(width: 5, height: 36)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: band.label)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Palette.text)
+                Text(verbatim: WarningTimeline.span(from: band.start, to: band.end))
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondary)
+            }
+            Spacer(minLength: 8)
+            Text(verbatim: band.level.word)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(ink)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(tint, in: Capsule())
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+
+    private func outlookTint(_ level: WarningOutlookLevel) -> Color {
+        switch level {
+        case .imminent: return Color(red: 12.0 / 255, green: 0, blue: 12.0 / 255)
+        case .danger: return Color(red: 170.0 / 255, green: 0, blue: 170.0 / 255)
+        case .warning: return Color(red: 255.0 / 255, green: 40.0 / 255, blue: 0)
+        case .advisory: return Color(red: 242.0 / 255, green: 231.0 / 255, blue: 0)
         }
     }
 

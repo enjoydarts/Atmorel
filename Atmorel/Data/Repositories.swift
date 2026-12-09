@@ -249,6 +249,63 @@ struct OverviewRepository: Sendable {
         return Remote(value: SurfaceCharts(charts: charts, missing: missing), stale: stale)
     }
 
+    func twoWeek(officeCode: String, policy: NetworkPolicy) async throws -> Remote<TwoWeekOutlook> {
+        var notes: [TwoWeekNote] = []
+        var overviewMissing = true
+        var stale = false
+        do {
+            let payload = try await http.get(url: TwoWeekTemperature.overviewURL, ttl: TTL.overview, policy: policy)
+            stale = payload.stale
+            if let parsed = TwoWeekTemperature.overview(payload.data), !parsed.isEmpty {
+                notes = parsed
+                overviewMissing = false
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            overviewMissing = true
+        }
+        guard let numbers = TwoWeekTemperature.regionNumbers(officeCode: officeCode) else {
+            if notes.isEmpty {
+                throw HTTPFailure.invalidResponse
+            }
+            let outlook = TwoWeekOutlook(
+                notes: notes, regions: [], unreadableRegions: 0, overviewMissing: overviewMissing, mapped: false
+            )
+            return Remote(value: outlook, stale: stale)
+        }
+        var regions: [TwoWeekRegion] = []
+        var unreadable = 0
+        for number in numbers {
+            guard let name = TwoWeekTemperature.regionName(number),
+                  let url = TwoWeekTemperature.regionURL(number: String(number)) else {
+                unreadable += 1
+                continue
+            }
+            do {
+                let payload = try await http.get(url: url, ttl: TTL.overview, policy: policy)
+                stale = stale || payload.stale
+                if let region = TwoWeekTemperature.region(payload.data, number: number, name: name) {
+                    regions.append(region)
+                } else {
+                    unreadable += 1
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                unreadable += 1
+            }
+        }
+        if notes.isEmpty && regions.isEmpty {
+            throw HTTPFailure.invalidResponse
+        }
+        let outlook = TwoWeekOutlook(
+            notes: notes, regions: regions, unreadableRegions: unreadable,
+            overviewMissing: overviewMissing, mapped: true
+        )
+        return Remote(value: outlook, stale: stale)
+    }
+
     func seasons(policy: NetworkPolicy) async throws -> Remote<SeasonReport> {
         async let month = seasonBulletin("P1M", policy: policy)
         async let quarter = seasonBulletin("P3M", policy: policy)
@@ -300,6 +357,49 @@ struct WarningRepository: Sendable {
             throw HTTPFailure.invalidResponse
         }
         return Remote(value: bulletin, stale: warning.stale)
+    }
+
+    func outlook(place: Place, policy: NetworkPolicy) async throws -> Remote<WarningOutlook> {
+        let relmURL = URL(string: "https://www.jma.go.jp/bosai/common/const/class20relm.json")!
+        let relm = try await http.get(url: relmURL, ttl: TTL.catalog, policy: policy)
+        let boxes = WarningTimeline.boxes(relm.data)
+        let candidates = boxes.filter { $0.contains(latitude: place.latitude, longitude: place.longitude) }
+        guard !candidates.isEmpty, candidates.count <= 8 else {
+            return Remote(value: .unidentified, stale: relm.stale)
+        }
+        var polygons: [String: Data] = [:]
+        var stale = relm.stale
+        for box in candidates {
+            guard let url = WarningTimeline.geojsonURL(code: box.code) else {
+                throw HTTPFailure.invalidResponse
+            }
+            let payload = try await http.get(url: url, ttl: TTL.catalog, policy: policy)
+            polygons[box.code] = payload.data
+            stale = stale || payload.stale
+        }
+        let chosen: (code: String, name: String)
+        switch WarningTimeline.pick(latitude: place.latitude, longitude: place.longitude, boxes: candidates, polygons: polygons) {
+        case .one(let code, let name):
+            chosen = (code, name)
+        case .none, .ambiguous:
+            return Remote(value: .unidentified, stale: stale)
+        case .incomplete:
+            throw HTTPFailure.invalidResponse
+        }
+        let areaURL = URL(string: "https://www.jma.go.jp/bosai/common/const/area.json")!
+        let catalog = try await http.get(url: areaURL, ttl: TTL.catalog, policy: policy)
+        stale = stale || catalog.stale
+        guard let office = WarningTimeline.officeCode(class20: chosen.code, areaCatalog: catalog.data),
+              let timelineURL = WarningTimeline.timelineURL(office: office) else {
+            throw HTTPFailure.invalidResponse
+        }
+        let timeline = try await http.get(url: timelineURL, ttl: TTL.warning, policy: policy)
+        guard var outlook = WarningTimeline.outlook(timeline.data, areaCode: chosen.code) else {
+            throw HTTPFailure.invalidResponse
+        }
+        outlook.areaName = chosen.name
+        outlook.identified = true
+        return Remote(value: outlook, stale: stale || timeline.stale)
     }
 }
 

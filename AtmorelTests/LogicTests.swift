@@ -460,6 +460,116 @@ final class LogicTests: XCTestCase {
         XCTAssertNil(JMAParser.warnings(Data("[]".utf8), names: [:]))
     }
 
+    func testWarningTimelineKeepsOfficialLevels() throws {
+        let json = """
+        {"publishingOffice":"気象庁","reportDatetime":"2026-12-09T17:00:00+09:00","timeSeries":[{
+          "timeDefines":[
+            {"dateTime":"2026-12-09T18:00:00+09:00","duration":"PT3H"},
+            {"dateTime":"2026-12-09T21:00:00+09:00","duration":"PX"},
+            {"dateTime":"2026-12-10T00:00:00+09:00","duration":"PT3H"},
+            {"dateTime":"2026-12-10T03:00:00+09:00","duration":"PT3H"}
+          ],
+          "class20Items":[
+            {"areaCode":"1310100","kinds":[
+              {"significancyParts":[{"type":"大雨浸水危険度","locals":[{"codes":["11","41","20","20"]}]}]},
+              {"significancyParts":[{"type":"雪危険度","locals":[{"codes":["30","01","01","00"]}]}]},
+              {"significancyParts":[{"type":"波危険度","locals":[
+                {"areaName":"陸上","codes":["20","01","01","01"]},
+                {"areaName":"海上","codes":["01","01","01","01"]}
+              ]}]},
+              {"significancyParts":[{"type":"霜危険度","locals":[{"codes":["51","00","00","00"]}]}]}
+            ]},
+            {"areaCode":"1310200","kinds":[
+              {"significancyParts":[{"type":"雷危険度","locals":[{"codes":["41","41","41","41"]}]}]}
+            ]}
+          ]
+        }]}
+        """.data(using: .utf8)!
+        let outlook = try XCTUnwrap(WarningTimeline.outlook(json, areaCode: "1310100"))
+        XCTAssertTrue(outlook.areaListed)
+        XCTAssertTrue(outlook.sawComparableCode)
+        XCTAssertEqual(outlook.publishingOffice, "気象庁")
+        XCTAssertEqual(outlook.bands.map(\.label), ["大雨", "大雪", "波浪・陸上", "霜"])
+        XCTAssertEqual(outlook.bands.map(\.level), [.advisory, .warning, .advisory, .imminent])
+        let rain = outlook.bands[0]
+        XCTAssertEqual(WarningTimeline.span(from: rain.start, to: rain.end), "10日 0–6時")
+        XCTAssertEqual(WarningTimeline.span(from: outlook.bands[1].start, to: outlook.bands[1].end), "9日 18–21時")
+        XCTAssertEqual(outlook.bands.map(\.label).contains("波浪・海上"), false)
+        XCTAssertEqual(outlook.bands.map(\.label).contains("雷"), false)
+        let quiet = """
+        {"timeSeries":[{"timeDefines":[{"dateTime":"2026-12-09T18:00:00+09:00","duration":"PT3H"}],
+          "class20Items":[{"areaCode":"1310100","kinds":[
+            {"significancyParts":[{"type":"大雨浸水危険度","locals":[{"codes":["11"]}]}]}
+          ]}]}]}
+        """.data(using: .utf8)!
+        let calm = try XCTUnwrap(WarningTimeline.outlook(quiet, areaCode: "1310100"))
+        XCTAssertTrue(calm.sawComparableCode)
+        XCTAssertTrue(calm.bands.isEmpty)
+        let missing = """
+        {"timeSeries":[{"timeDefines":[{"dateTime":"2026-12-09T18:00:00+09:00","duration":"PT3H"}],
+          "class20Items":[{"areaCode":"1310100","kinds":[
+            {"significancyParts":[{"type":"風危険度","locals":[{"codes":["00"]}]}]}
+          ]}]}]}
+        """.data(using: .utf8)!
+        let blank = try XCTUnwrap(WarningTimeline.outlook(missing, areaCode: "1310100"))
+        XCTAssertTrue(blank.areaListed)
+        XCTAssertFalse(blank.sawComparableCode)
+        XCTAssertTrue(blank.bands.isEmpty)
+        let absent = try XCTUnwrap(WarningTimeline.outlook(json, areaCode: "1310300"))
+        XCTAssertFalse(absent.areaListed)
+        XCTAssertNil(WarningTimeline.outlook(Data("[]".utf8), areaCode: "1310100"))
+        XCTAssertNil(WarningTimeline.timelineURL(office: "../130000"))
+        XCTAssertEqual(
+            WarningTimeline.timelineURL(office: "130000")?.absoluteString,
+            "https://www.jma.go.jp/bosai/warning_timeline/data/130000.json"
+        )
+        XCTAssertTrue(WarningTimeline.pageURL(areaCode: "1310100").absoluteString.contains("area_type=class20s"))
+        XCTAssertTrue(WarningTimeline.pageURL(areaCode: "1310100").absoluteString.contains("area_code=1310100"))
+        XCTAssertFalse(WarningTimeline.pageURL(areaCode: "../1310100").absoluteString.contains("area_code"))
+        let catalog = """
+        {"offices":{"130000":{"name":"東京都"}},
+         "class10s":{"130010":{"parent":"130000"},"130040":{"parent":"130000"}},
+         "class15s":{"130011":{"parent":"130010"}},
+         "class20s":{"1310100":{"parent":"130011"},"1342100":{"parent":"130040"},"9999999":{"parent":"../130000"}}}
+        """.data(using: .utf8)!
+        XCTAssertEqual(WarningTimeline.officeCode(class20: "1310100", areaCatalog: catalog), "130000")
+        XCTAssertEqual(WarningTimeline.officeCode(class20: "1342100", areaCatalog: catalog), "130000")
+        XCTAssertNil(WarningTimeline.officeCode(class20: "9999999", areaCatalog: catalog))
+        let bounds = """
+        {"1310100":{"name":"千代田区","ne":[2,2],"sw":[0,0]},
+         "../1310100":{"name":"抜け道","ne":[2,2],"sw":[0,0]},
+         "1310200":{"name":"逆","ne":[0,0],"sw":[2,2]}}
+        """.data(using: .utf8)!
+        let boxes = WarningTimeline.boxes(bounds)
+        XCTAssertEqual(boxes.map(\.code), ["1310100"])
+        let squareText = """
+        {"type":"FeatureCollection","features":[{"type":"Feature","properties":{"code":"1310100","name":"千代田区"},
+          "geometry":{"type":"Polygon","coordinates":[[[0,0],[2,0],[2,2],[0,2],[0,0]],[[0.4,0.4],[0.6,0.4],[0.6,0.6],[0.4,0.6],[0.4,0.4]]]}}]}
+        """
+        let square = Data(squareText.utf8)
+        XCTAssertEqual(
+            WarningTimeline.pick(latitude: 1, longitude: 1, boxes: boxes, polygons: ["1310100": square]),
+            .one(code: "1310100", name: "千代田区")
+        )
+        XCTAssertEqual(
+            WarningTimeline.pick(latitude: 0.5, longitude: 0.5, boxes: boxes, polygons: ["1310100": square]),
+            .none
+        )
+        XCTAssertEqual(
+            WarningTimeline.pick(latitude: 1, longitude: 1, boxes: boxes, polygons: [:]),
+            .incomplete
+        )
+        let other = Data(squareText.replacingOccurrences(of: "1310100", with: "1310200").utf8)
+        let two = boxes + [WarningTimeline.Box(code: "1310200", name: "中央区", south: 0, west: 0, north: 2, east: 2)]
+        XCTAssertEqual(
+            WarningTimeline.pick(latitude: 1, longitude: 1, boxes: two, polygons: ["1310100": square, "1310200": other]),
+            .ambiguous
+        )
+        let evening = try XCTUnwrap(JMATime.parseISO("2026-12-09T21:00:00+09:00"))
+        let midnight = try XCTUnwrap(JMATime.parseISO("2026-12-10T00:00:00+09:00"))
+        XCTAssertEqual(WarningTimeline.span(from: evening, to: midnight), "9日 21–24時")
+    }
+
     func testCoordinateRoundingAndPreviousSeries() throws {
         XCTAssertEqual(Geo.roundedCoordinate(35.681236), "35.681")
         let url = try XCTUnwrap(OpenMeteo.forecastURL(latitude: 35.681236, longitude: 139.76789, model: "jma_seamless", days: 15))
@@ -853,6 +963,64 @@ final class LogicTests: XCTestCase {
         XCTAssertEqual(ScreenPosture.choose(width: 669, regular: true, hinge: .open), .book)
         XCTAssertEqual(ScreenPosture.choose(width: 951, regular: true, hinge: .partial), .tent)
         XCTAssertEqual(ScreenPosture.choose(width: 951, regular: true, hinge: .closed), .sidebar)
+    }
+
+    func testTwoWeekKeepsTheLegendClassAndTheOriginalText() throws {
+        let overview = """
+        [{"reportDateTime":"令和8年12月9日14時30分","publishingOffice":"気象庁","text":"　そのまま。"}]
+        """.data(using: .utf8)!
+        let notes = try XCTUnwrap(TwoWeekTemperature.overview(overview))
+        XCTAssertEqual(notes.map(\.text), ["　そのまま。"])
+        XCTAssertEqual(notes.first?.issuedText, "令和8年12月9日14時30分")
+        XCTAssertEqual(notes.first?.office, "気象庁")
+        XCTAssertEqual(TwoWeekTemperature.overview(Data("[]".utf8))?.isEmpty, true)
+        XCTAssertNil(TwoWeekTemperature.overview(Data("{}".utf8)))
+
+        let regionJSON = """
+        {"No":"20","reportDate":{"yy":2026,"mm":12,"dd":9,"hh":17},
+         "obs":[{"yy":2026,"mm":12,"dd":8,"elem":1,"nrm":-9999,"obs":7.6,"rank":2}],
+         "wk1":[{"yy":2026,"mm":12,"dd":16,"elem":1,"fcst":-0.8,"rank":0},{"yy":2026,"mm":12,"dd":15,"elem":2,"fcst":9,"rank":3}],
+         "wk2":[{"yy":2026,"mm":12,"dd":19,"elem":1,"nrm":-9999,"rank":4},{"yy":2026,"mm":12,"dd":18,"elem":1,"rank":-2}]}
+        """.data(using: .utf8)!
+        let region = try XCTUnwrap(TwoWeekTemperature.region(regionJSON, number: 20, name: "関東甲信地方"))
+        XCTAssertEqual(region.issuedAt, JMATime.parseKey("20261209170000"))
+        XCTAssertNotEqual(region.issuedAt, JMATime.parseKey("20261209143000"))
+        XCTAssertEqual(region.past.map(\.level), [.veryHigh])
+        XCTAssertNil(region.past.first?.window)
+        XCTAssertEqual(region.firstWeek.map(\.level), [.normal])
+        XCTAssertEqual(region.secondWeek.map(\.level), [.veryLow])
+        XCTAssertEqual(region.secondWeek.first?.window, "（16～20日）")
+        XCTAssertEqual(TwoWeekLevel.from(rank: -3), .veryLow)
+        XCTAssertEqual(TwoWeekLevel.from(rank: -1), .low)
+        XCTAssertEqual(TwoWeekLevel.from(rank: 1), .high)
+        XCTAssertEqual(TwoWeekLevel.from(rank: 3), .veryHigh)
+        XCTAssertNil(TwoWeekLevel.from(rank: 4))
+        XCTAssertEqual(TwoWeekLevel.veryLow.word, "かなり低い")
+        XCTAssertEqual(TwoWeekLevel.low.word, "低い")
+        let yearEnd = try XCTUnwrap(JMATime.parseKey("20261231120000"))
+        XCTAssertEqual(TwoWeekTemperature.windowLabel(around: yearEnd), "（12月29日～1月2日）")
+        XCTAssertNil(TwoWeekTemperature.region(regionJSON, number: 12, name: "北海道日本海側"))
+        XCTAssertNil(TwoWeekTemperature.region(Data("[]".utf8), number: 20, name: "関東甲信地方"))
+        let bare = try XCTUnwrap(TwoWeekTemperature.region(Data("{\"No\":\"20\"}".utf8), number: 20, name: "関東甲信地方"))
+        XCTAssertFalse(bare.hasClass)
+
+        XCTAssertEqual(
+            TwoWeekTemperature.regionURL(number: "20")?.absoluteString,
+            "https://www.data.jma.go.jp/cpd/twoweek/data/Latest/data_20.json"
+        )
+        XCTAssertNil(TwoWeekTemperature.regionURL(number: "../20"))
+        XCTAssertNil(TwoWeekTemperature.regionURL(number: "020"))
+        XCTAssertEqual(TwoWeekTemperature.regionNumbers(officeCode: "130000"), [20])
+        XCTAssertEqual(TwoWeekTemperature.regionNumbers(officeCode: "011000"), [12, 13])
+        XCTAssertEqual(TwoWeekTemperature.regionNumbers(officeCode: "017000"), [12, 14])
+        XCTAssertEqual(TwoWeekTemperature.regionNumbers(officeCode: "460100"), [32])
+        XCTAssertEqual(TwoWeekTemperature.regionNumbers(officeCode: "460040"), [33])
+        XCTAssertEqual(TwoWeekTemperature.regionNumbers(officeCode: "250000"), [24, 25])
+        XCTAssertEqual(TwoWeekTemperature.regionNumbers(officeCode: "350000"), [30])
+        XCTAssertNil(TwoWeekTemperature.regionNumbers(officeCode: "999999"))
+        for office in RegionCatalog.offices {
+            XCTAssertNotNil(TwoWeekTemperature.regionNumbers(officeCode: office.code), office.code)
+        }
     }
 }
 

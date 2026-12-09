@@ -541,6 +541,59 @@ struct WarningBulletin: Equatable, Sendable {
     var parsed: Bool
 }
 
+enum WarningOutlookLevel: Int, Comparable, Sendable {
+    case advisory = 2
+    case warning = 3
+    case danger = 4
+    case imminent = 5
+
+    static func < (lhs: WarningOutlookLevel, rhs: WarningOutlookLevel) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    var word: String {
+        switch self {
+        case .advisory: "注意"
+        case .warning: "警戒"
+        case .danger: "危険"
+        case .imminent: "災害切迫"
+        }
+    }
+}
+
+struct WarningOutlookBand: Identifiable, Equatable, Sendable {
+    var type: String
+    var title: String
+    var localName: String
+    var level: WarningOutlookLevel
+    var start: Date
+    var end: Date
+
+    var id: String {
+        "\(type)|\(localName)|\(level.rawValue)|\(start.timeIntervalSince1970)|\(end.timeIntervalSince1970)"
+    }
+
+    var label: String {
+        localName.isEmpty ? title : "\(title)・\(localName)"
+    }
+}
+
+struct WarningOutlook: Equatable, Sendable {
+    var areaCode: String
+    var areaName: String
+    var issuedAt: Date?
+    var publishingOffice: String
+    var bands: [WarningOutlookBand]
+    var sawComparableCode: Bool
+    var areaListed: Bool
+    var identified: Bool
+
+    static let unidentified = WarningOutlook(
+        areaCode: "", areaName: "", issuedAt: nil, publishingOffice: "",
+        bands: [], sawComparableCode: false, areaListed: false, identified: false
+    )
+}
+
 struct ComparisonSeries: Identifiable, Equatable, Sendable {
     var id: String
     var points: [ComparisonPoint]
@@ -1210,11 +1263,13 @@ enum OfficialLinks {
     static let estimate = URL(string: "https://www.jma.go.jp/bosai/suikei/")!
     static let risk = URL(string: "https://www.jma.go.jp/bosai/risk/")!
     static let warnings = URL(string: "https://www.jma.go.jp/bosai/warning/")!
+    static let warningTimeline = URL(string: "https://www.jma.go.jp/bosai/warning_timeline/")!
     static let portal = URL(string: "https://www.jma.go.jp/bosai/")!
     static let weatherMap = URL(string: "https://www.jma.go.jp/bosai/weather_map/")!
     static let satelliteMap = URL(string: "https://www.jma.go.jp/bosai/map.html")!
     static let typhoon = URL(string: "https://www.jma.go.jp/bosai/typhoon/")!
     static let season = URL(string: "https://www.jma.go.jp/bosai/map.html#contents=season")!
+    static let twoWeek = URL(string: "https://www.data.jma.go.jp/cpd/twoweek/")!
     static let dust = URL(string: "https://www.data.jma.go.jp/env/kosa/fcst/")!
     static let forecast = URL(string: "https://www.jma.go.jp/bosai/forecast/")!
     static let openMeteo = URL(string: "https://open-meteo.com/")!
