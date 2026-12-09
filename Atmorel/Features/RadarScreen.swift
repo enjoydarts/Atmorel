@@ -7,22 +7,60 @@ struct RadarScreen: View {
     @Environment(Preferences.self) private var preferences
     @Environment(\.accessibilityReduceMotion) private var reduce
     @State private var sequence: RadarSequence?
+    @State private var thunderSequence: RadarSequence?
+    @State private var tornadoSequence: RadarSequence?
+    @State private var shortRainSequence: RadarSequence?
+    @State private var snowSequence: RadarSequence?
     @State private var index = 0
     @State private var playing = false
     @State private var failure: String?
     @State private var loading = false
     @State private var stale = false
     @State private var trackUser = false
+    @State private var layer = RadarLayer.rain
+    @State private var band = SatelliteBand.infrared
+    @State private var satelliteFrames: [SatelliteFrame] = []
+    @State private var satelliteIndex = 0
     @State private var safari: WebLink?
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            RadarMap(frame: current, place: places.selected, trackUser: trackUser)
+            RadarMap(
+                nowcast: layer == .satellite ? nil : current,
+                tileRoot: layer.tileRoot,
+                tileElement: layer.tileElement,
+                tileZoom: layer.tileZoom,
+                satellite: layer == .satellite ? satelliteFrame : nil,
+                band: band,
+                place: places.selected,
+                trackUser: trackUser
+            )
                 .ignoresSafeArea(edges: .bottom)
-            legend
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .padding(.leading, 12)
-                .padding(.top, 8)
+            if layer == .rain || layer == .shortRain {
+                legend(shortTerm: layer == .shortRain)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(.leading, 12)
+                    .padding(.top, 8)
+            } else if layer == .thunder || layer == .tornado {
+                activityLegend
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(.leading, 12)
+                    .padding(.top, 8)
+            } else if layer == .snow {
+                snowLegend
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(.leading, 12)
+                    .padding(.top, 8)
+            } else {
+                Text(band.caption)
+                    .font(.caption)
+                    .foregroundStyle(Palette.text)
+                    .padding(8)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(.leading, 12)
+                    .padding(.top, 8)
+            }
             controls
         }
         .background(Palette.background)
@@ -31,14 +69,58 @@ struct RadarScreen: View {
         }
         .task { await reload(false) }
         .task(id: playing) { await play() }
+        .onChange(of: layer) { _, new in
+            playing = false
+            failure = nil
+            switch new {
+            case .satellite where satelliteFrames.isEmpty:
+                Task { await loadSatellite(false) }
+            case .thunder where thunderSequence == nil:
+                Task { await loadActivity(.thunder, force: false) }
+            case .tornado where tornadoSequence == nil:
+                Task { await loadActivity(.tornado, force: false) }
+            case .shortRain where shortRainSequence == nil:
+                Task { await loadExtra(.shortRain, force: false) }
+            case .snow where snowSequence == nil:
+                Task { await loadExtra(.snowDepth, force: false) }
+            case .rain:
+                if let sequence { index = min(index, max(sequence.frames.count - 1, 0)) }
+            case .thunder:
+                if let thunderSequence { index = thunderSequence.latestObservationIndex }
+            case .tornado:
+                if let tornadoSequence { index = tornadoSequence.latestObservationIndex }
+            case .shortRain:
+                if let shortRainSequence { index = shortRainSequence.latestObservationIndex }
+            case .snow:
+                if let snowSequence { index = snowSequence.latestObservationIndex }
+            default:
+                break
+            }
+        }
+    }
+
+    private var active: RadarSequence? {
+        switch layer {
+        case .rain: sequence
+        case .thunder: thunderSequence
+        case .tornado: tornadoSequence
+        case .shortRain: shortRainSequence
+        case .snow: snowSequence
+        case .satellite: nil
+        }
+    }
+
+    private var satelliteFrame: SatelliteFrame? {
+        guard satelliteFrames.indices.contains(satelliteIndex) else { return nil }
+        return satelliteFrames[satelliteIndex]
     }
 
     private var current: RadarFrame? {
-        guard let frames = sequence?.frames, frames.indices.contains(index) else { return nil }
+        guard let frames = active?.frames, frames.indices.contains(index) else { return nil }
         return frames[index]
     }
 
-    private var legend: some View {
+    private func legend(shortTerm: Bool) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("mm/h")
                 .font(.caption2.weight(.semibold))
@@ -58,18 +140,167 @@ struct RadarScreen: View {
         .padding(8)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(String(localized: "降水強度。濃い紫が80ミリ以上、一番薄い色が1ミリ未満。単位は1時間あたりミリメートル"))
+        .accessibilityLabel(shortTerm
+            ? String(localized: "降水短時間予報の1時間降水量。濃い紫が80ミリ以上、一番薄い色が1ミリ未満。")
+            : String(localized: "降水強度。濃い紫が80ミリ以上、一番薄い色が1ミリ未満。単位は1時間あたりミリメートル"))
+    }
+
+    private var snowLegend: some View {
+        let rows: [(String, Color)] = [
+            ("200", Color(red: 180 / 255, green: 0, blue: 104 / 255)),
+            ("150", Color(red: 1, green: 40 / 255, blue: 0)),
+            ("100", Color(red: 1, green: 153 / 255, blue: 0)),
+            ("50", Color(red: 1, green: 245 / 255, blue: 0)),
+            ("20", Color(red: 0, green: 65 / 255, blue: 1)),
+            ("5", Color(red: 33 / 255, green: 140 / 255, blue: 1)),
+            ("", Color(red: 160 / 255, green: 210 / 255, blue: 1))
+        ]
+        return VStack(alignment: .leading, spacing: 2) {
+            Text("cm")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Palette.text)
+            ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                HStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(row.1)
+                        .frame(width: 14, height: 10)
+                    if !row.0.isEmpty {
+                        Text(row.0)
+                            .font(.caption2)
+                            .foregroundStyle(Palette.text)
+                    }
+                }
+            }
+            Text(ExtraMap.snowDepth.caption)
+                .font(.caption2)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 160, alignment: .leading)
+        }
+        .padding(8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(String(localized: "積雪の深さ。単位はセンチメートル。200、150、100、50、20、5。一番薄い色には印刷された数値がありません。"))
+    }
+
+    private var activityLegend: some View {
+        let kind: NowcastKind = layer == .tornado ? .tornado : .thunder
+        let rows: [(String, Color)] = kind == .tornado
+            ? [("2", Color(red: 1, green: 40 / 255, blue: 0)), ("1", Color(red: 250 / 255, green: 245 / 255, blue: 0))]
+            : [
+                ("4", Color(red: 200 / 255, green: 0, blue: 1)),
+                ("3", Color(red: 1, green: 40 / 255, blue: 0)),
+                ("2", Color(red: 1, green: 170 / 255, blue: 0)),
+                ("1", Color(red: 1, green: 245 / 255, blue: 0))
+            ]
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(kind == .tornado ? "確度" : "活動度")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Palette.text)
+            ForEach(rows, id: \.0) { row in
+                HStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(row.1)
+                        .frame(width: 14, height: 10)
+                    Text(row.0)
+                        .font(.caption2)
+                        .foregroundStyle(Palette.text)
+                }
+            }
+            Text(kind.caption)
+                .font(.caption2)
+                .foregroundStyle(Palette.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: 160, alignment: .leading)
+        }
+        .padding(8)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .accessibilityElement(children: .combine)
     }
 
     private var controls: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if loading && sequence == nil {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(RadarLayer.allCases) { item in
+                        Button {
+                            layer = item
+                        } label: {
+                            Text(item.title)
+                                .font(.subheadline.weight(layer == item ? .semibold : .regular))
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 44)
+                                .background(layer == item ? Palette.mist : Color.clear, in: Capsule())
+                        }
+                        .accessibilityAddTraits(layer == item ? .isSelected : [])
+                    }
+                }
+            }
+            .accessibilityLabel(String(localized: "地図"))
+            if layer == .satellite {
+                Picker("衛星", selection: $band) {
+                    ForEach(SatelliteBand.allCases) { item in
+                        Text(item.title).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+            if loading && sequence == nil && layer == .rain {
                 ProgressView("雨雲を取得しています")
             }
-            if let failure, sequence == nil {
-                FailureNote(message: failure) { Task { await reload(true) } }
+            if loading && thunderSequence == nil && layer == .thunder {
+                ProgressView("雷活動度を取得しています")
             }
-            if let frame = current, let sequence {
+            if loading && tornadoSequence == nil && layer == .tornado {
+                ProgressView("竜巻発生確度を取得しています")
+            }
+            if loading && shortRainSequence == nil && layer == .shortRain {
+                ProgressView("降水短時間予報を取得しています")
+            }
+            if loading && snowSequence == nil && layer == .snow {
+                ProgressView("積雪を取得しています")
+            }
+            if loading && satelliteFrames.isEmpty && layer == .satellite {
+                ProgressView("ひまわりを取得しています")
+            }
+            if let failure, active == nil && (layer == .satellite ? satelliteFrames.isEmpty : true) {
+                FailureNote(message: failure) {
+                    Task {
+                        switch layer {
+                        case .rain: await reload(true)
+                        case .thunder: await loadActivity(.thunder, force: true)
+                        case .tornado: await loadActivity(.tornado, force: true)
+                        case .shortRain: await loadExtra(.shortRain, force: true)
+                        case .snow: await loadExtra(.snowDepth, force: true)
+                        case .satellite: await loadSatellite(true)
+                        }
+                    }
+                }
+            }
+            if layer == .satellite, let frame = satelliteFrame {
+                Text(Clock.dateTime(frame.valid, zone: JMATime.zone))
+                    .font(.headline)
+                    .foregroundStyle(Palette.text)
+                if satelliteFrames.count > 1 {
+                    Slider(
+                        value: Binding(
+                            get: { Double(satelliteIndex) },
+                            set: { satelliteIndex = Int($0.rounded()) }
+                        ),
+                        in: 0...Double(satelliteFrames.count - 1),
+                        step: 1
+                    )
+                    .accessibilityLabel(String(localized: "ひまわりの時刻"))
+                }
+                SourceStamp(source: band.source, moment: Freshness.phrase(from: frame.valid))
+                Button {
+                    safari = WebLink(url: OfficialLinks.satelliteMap)
+                } label: {
+                    Label("気象庁の地図", systemImage: "arrow.up.right.square")
+                        .font(.footnote)
+                        .frame(minHeight: 44, alignment: .leading)
+                }
+            } else if let frame = current, let sequence = active {
                 HStack(alignment: .firstTextBaseline) {
                     Text(Clock.dateTime(frame.valid, zone: JMATime.zone))
                         .font(.headline)
@@ -104,17 +335,17 @@ struct RadarScreen: View {
                     in: 0...Double(max(sequence.frames.count - 1, 0)),
                     step: 1
                 )
-                .accessibilityLabel(String(localized: "雨雲の時刻"))
+                .accessibilityLabel(layer.timeLabel)
                 if stale {
                     Text("保存済みの時刻一覧です。")
                         .font(.caption)
                         .foregroundStyle(Palette.secondary)
                 }
-                SourceStamp(source: "気象庁 高解像度降水ナウキャスト", moment: Freshness.phrase(from: sequence.fetchedAt))
+                SourceStamp(source: layer.source, moment: Freshness.phrase(from: sequence.fetchedAt))
                 Button {
-                    safari = WebLink(url: OfficialLinks.nowcast)
+                    safari = WebLink(url: layer.officialURL)
                 } label: {
-                    Label("気象庁の雨雲ページ", systemImage: "arrow.up.right.square")
+                    Label(layer.officialTitle, systemImage: "arrow.up.right.square")
                         .font(.footnote)
                         .frame(minHeight: 44, alignment: .leading)
                 }
@@ -142,16 +373,138 @@ struct RadarScreen: View {
         }
     }
 
+    private func loadActivity(_ kind: NowcastKind, force: Bool) async {
+        loading = true
+        defer { loading = false }
+        let policy = services.paths.policy(reload: force, wifiOnly: preferences.wifiOnly)
+        do {
+            let remote = try await services.radar.activity(kind: kind, policy: policy)
+            switch kind {
+            case .thunder: thunderSequence = remote.value
+            case .tornado: tornadoSequence = remote.value
+            case .rain: break
+            }
+            stale = remote.stale
+            failure = nil
+            if layer.kind == kind { index = remote.value.latestObservationIndex }
+        } catch {
+            let message = UserMessage.describe(error)
+            if !message.isEmpty, layer.kind == kind { failure = message }
+        }
+    }
+
+    private func loadExtra(_ map: ExtraMap, force: Bool) async {
+        loading = true
+        defer { loading = false }
+        let policy = services.paths.policy(reload: force, wifiOnly: preferences.wifiOnly)
+        do {
+            let remote = try await services.radar.extra(map, policy: policy)
+            switch map {
+            case .shortRain: shortRainSequence = remote.value
+            case .snowDepth: snowSequence = remote.value
+            }
+            stale = remote.stale
+            failure = nil
+            if layer.extra == map { index = remote.value.latestObservationIndex }
+        } catch {
+            let message = UserMessage.describe(error)
+            if !message.isEmpty, layer.extra == map { failure = message }
+        }
+    }
+
+    private func loadSatellite(_ force: Bool) async {
+        loading = true
+        defer { loading = false }
+        let policy = services.paths.policy(reload: force, wifiOnly: preferences.wifiOnly)
+        do {
+            let remote = try await services.radar.satellite(policy: policy)
+            satelliteFrames = remote.value
+            satelliteIndex = max(remote.value.count - 1, 0)
+            failure = nil
+        } catch {
+            let message = UserMessage.describe(error)
+            if !message.isEmpty { failure = message }
+        }
+    }
+
     private func play() async {
-        guard playing else { return }
+        guard playing, layer != .satellite else { return }
         while playing, !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(reduce ? 1200 : 700))
-            guard playing, !Task.isCancelled, let count = sequence?.frames.count, count > 1 else { return }
+            guard playing, !Task.isCancelled, let count = active?.frames.count, count > 1 else { return }
             if index + 1 < count {
                 index += 1
             } else {
                 playing = false
             }
+        }
+    }
+}
+
+private enum RadarLayer: String, CaseIterable, Identifiable {
+    case rain, thunder, tornado, shortRain, snow, satellite
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .rain: NowcastKind.rain.title
+        case .thunder: NowcastKind.thunder.title
+        case .tornado: NowcastKind.tornado.title
+        case .shortRain: ExtraMap.shortRain.title
+        case .snow: ExtraMap.snowDepth.title
+        case .satellite: String(localized: "衛星")
+        }
+    }
+
+    var kind: NowcastKind {
+        switch self {
+        case .thunder: .thunder
+        case .tornado: .tornado
+        case .rain, .shortRain, .snow, .satellite: .rain
+        }
+    }
+
+    var extra: ExtraMap? {
+        switch self {
+        case .shortRain: .shortRain
+        case .snow: .snowDepth
+        default: nil
+        }
+    }
+
+    var tileRoot: URL { extra?.root ?? RadarTiles.root }
+    var tileElement: String { extra?.element ?? kind.rawValue }
+    var tileZoom: Int { extra?.maximumZoom ?? kind.maximumZoom }
+
+    var source: String {
+        if let extra { return extra.source }
+        if self == .satellite { return SatelliteBand.infrared.source }
+        return kind.source
+    }
+
+    var officialURL: URL {
+        switch self {
+        case .shortRain: OfficialLinks.shortRain
+        case .snow: OfficialLinks.snow
+        default: OfficialLinks.nowcast
+        }
+    }
+
+    var officialTitle: String {
+        switch self {
+        case .shortRain: String(localized: "気象庁の降水短時間予報")
+        case .snow: String(localized: "気象庁の積雪")
+        default: String(localized: "気象庁の雨雲ページ")
+        }
+    }
+
+    var timeLabel: String {
+        switch self {
+        case .rain: String(localized: "雨雲の時刻")
+        case .thunder, .tornado: String(localized: "ナウキャストの時刻")
+        case .shortRain: String(localized: "降水短時間予報の時刻")
+        case .snow: String(localized: "積雪の時刻")
+        case .satellite: String(localized: "ひまわりの時刻")
         }
     }
 }
@@ -170,7 +523,12 @@ private enum RadarLegend {
 }
 
 struct RadarMap: UIViewRepresentable {
-    var frame: RadarFrame?
+    var nowcast: RadarFrame?
+    var tileRoot: URL = RadarTiles.root
+    var tileElement: String = NowcastKind.rain.rawValue
+    var tileZoom: Int = NowcastKind.rain.maximumZoom
+    var satellite: SatelliteFrame?
+    var band: SatelliteBand = .infrared
     var place: Place?
     var trackUser: Bool
 
@@ -211,12 +569,15 @@ struct RadarMap: UIViewRepresentable {
                 animated: false
             )
         }
-        if context.coordinator.frameID != frame?.id {
-            map.overlays.compactMap { $0 as? RainRadarOverlay }.forEach(map.removeOverlay)
-            if let frame {
-                map.addOverlay(RainRadarOverlay(frame: frame), level: .aboveRoads)
+        let nextID = nowcast.map { "\(tileElement)-\($0.id)" } ?? satellite.map { "sat-\(band.rawValue)-\($0.id)" }
+        if context.coordinator.frameID != nextID {
+            map.overlays.compactMap { $0 as? MKTileOverlay }.forEach(map.removeOverlay)
+            if let nowcast {
+                map.addOverlay(RainRadarOverlay(frame: nowcast, root: tileRoot, element: tileElement, maximumZoom: tileZoom), level: .aboveRoads)
+            } else if let satellite {
+                map.addOverlay(HimawariOverlay(frame: satellite, band: band), level: .aboveRoads)
             }
-            context.coordinator.frameID = frame?.id
+            context.coordinator.frameID = nextID
         }
     }
 

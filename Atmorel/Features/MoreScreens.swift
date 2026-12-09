@@ -273,19 +273,25 @@ struct RootView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(\.scenePhase) private var scenePhase
     @State private var tab: AppTab = .weather
+    @State private var specialist: AppTab = .observations
     @State private var showPlaces = false
     @State private var showSettings = false
     @State private var reloadToken = 0
+    @State private var hinge = HingeReading.none
+    @State private var windowWidth: CGFloat = 0
 
     var body: some View {
-        Group {
-            if sizeClass == .regular {
-                split
-            } else {
-                tabs
+        shell
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { windowWidth = $0 }
+            .modifier(HingeReader(hinge: $hinge))
+            .onChange(of: hinge) { _, reading in
+                if reading == .open || reading == .partial, tab != .weather {
+                    specialist = tab
+                }
             }
-        }
-        .tint(Palette.accent)
+            .tint(Palette.accent)
         .preferredColorScheme(preferences.colorScheme)
         .sheet(isPresented: $showPlaces) { PlaceSheet() }
         .sheet(isPresented: $showSettings) { SettingsScreen() }
@@ -304,6 +310,55 @@ struct RootView: View {
             } else if phase == .background {
                 location.stop()
             }
+        }
+    }
+
+    private var posture: ScreenPosture {
+        ScreenPosture.choose(width: windowWidth, regular: sizeClass == .regular, hinge: hinge)
+    }
+
+    @ViewBuilder
+    private var shell: some View {
+        switch posture {
+        case .book, .tent:
+            if #available(iOS 27.1, *) {
+                spread
+            } else if sizeClass == .regular {
+                split
+            } else {
+                tabs
+            }
+        case .sidebar:
+            split
+        case .tabs:
+            tabs
+        }
+    }
+
+    @available(iOS 27.1, *)
+    private var spread: some View {
+        let arranged = ArrangementView(primary: { weatherPane }, secondary: { specialistPane })
+        return Group {
+            if posture == .book {
+                arranged
+                    .arrangementViewStyle(.split.axes(.horizontal))
+                    .splitArrangementLayoutRatio(0.44)
+            } else {
+                arranged.arrangementViewStyle(.automatic)
+            }
+        }
+    }
+
+    private var weatherPane: some View {
+        screen(.weather, showsPlace: true) { WeatherScreen(reloadToken: reloadToken) }
+    }
+
+    private var specialistPane: some View {
+        TabView(selection: $specialist) {
+            screen(.observations, showsPlace: true) { ObservationScreen(reloadToken: reloadToken) }.tag(AppTab.observations)
+            screen(.radar, showsPlace: true) { RadarScreen() }.tag(AppTab.radar)
+            screen(.overview, showsPlace: true) { OverviewScreen(reloadToken: reloadToken) }.tag(AppTab.overview)
+            screen(.analysis, showsPlace: true) { AnalysisScreen(reloadToken: reloadToken) }.tag(AppTab.analysis)
         }
     }
 
@@ -352,6 +407,11 @@ struct RootView: View {
     }
 
     private func tabRoot<Content: View>(_ tab: AppTab, @ViewBuilder content: () -> Content) -> some View {
+        screen(tab, showsPlace: sizeClass != .regular, content: content)
+            .tabItem { Label(tab.title, systemImage: tab.symbol) }
+    }
+
+    private func screen<Content: View>(_ tab: AppTab, showsPlace: Bool, @ViewBuilder content: () -> Content) -> some View {
         NavigationStack {
             Group {
                 if places.selected == nil && tab != .radar {
@@ -363,11 +423,10 @@ struct RootView: View {
             .navigationTitle(tab == .weather ? "" : tab.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) { if sizeClass != .regular { placeButton } }
+                ToolbarItem(placement: .topBarLeading) { if showsPlace { placeButton } }
                 ToolbarItem(placement: .topBarTrailing) { settingsButton }
             }
         }
-        .tabItem { Label(tab.title, systemImage: tab.symbol) }
     }
 
     private var placeButton: some View {

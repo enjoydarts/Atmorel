@@ -187,6 +187,75 @@ struct OverviewRepository: Sendable {
         guard let table = JMAParser.officeForecast(payload.data) else { throw HTTPFailure.invalidResponse }
         return Remote(value: table, stale: payload.stale)
     }
+
+    func typhoons(policy: NetworkPolicy) async throws -> Remote<TyphoonStatus> {
+        let url = URL(string: "https://www.jma.go.jp/bosai/typhoon/data/targetTc.json")!
+        let payload = try await http.get(url: url, ttl: TTL.warning, policy: policy)
+        guard let status = TyphoonParser.status(from: payload.data) else { throw HTTPFailure.invalidResponse }
+        return Remote(value: status, stale: payload.stale)
+    }
+
+    func warningChances(officeCode: String, policy: NetworkPolicy, now: Date = Date()) async throws -> Remote<WarningProbabilityBulletin> {
+        async let namesPayload = http.get(url: URL(string: "https://www.jma.go.jp/bosai/common/const/area.json")!, ttl: TTL.catalog, policy: policy)
+        let url = URL(string: "https://www.jma.go.jp/bosai/probability/data/probability/\(officeCode).json")!
+        let payload = try await http.get(url: url, ttl: TTL.warning, policy: policy)
+        let names = (try? await namesPayload).map { JMAParser.areaNames($0.data) } ?? [:]
+        guard let bulletin = WarningProbabilityParser.bulletin(payload.data, names: names, now: now) else {
+            throw HTTPFailure.invalidResponse
+        }
+        return Remote(value: bulletin, stale: payload.stale)
+    }
+
+    func surfaceChart(policy: NetworkPolicy) async throws -> Remote<SurfaceChart> {
+        let listURL = URL(string: "https://www.jma.go.jp/bosai/weather_map/data/list.json")!
+        let list = try await http.get(url: listURL, ttl: TTL.overview, policy: policy)
+        guard let picked = WeatherChartParser.latestJapanColor(from: list.data),
+              let imageURL = URL(string: "https://www.jma.go.jp/bosai/weather_map/data/png/\(picked.filename)") else {
+            throw HTTPFailure.invalidResponse
+        }
+        let image = try await http.get(url: imageURL, ttl: TTL.overview, policy: policy)
+        guard image.data.starts(with: Data([0x89, 0x50, 0x4E, 0x47])) else { throw HTTPFailure.invalidResponse }
+        let chart = SurfaceChart(image: image.data, reference: picked.reference, filename: picked.filename)
+        return Remote(value: chart, stale: list.stale || image.stale)
+    }
+
+    func seasons(policy: NetworkPolicy) async throws -> Remote<SeasonReport> {
+        async let month = seasonBulletin("P1M", policy: policy)
+        async let quarter = seasonBulletin("P3M", policy: policy)
+        async let half = seasonBulletin("P6M", policy: policy)
+        let results = await [month, quarter, half]
+        let bulletins = results.compactMap(\.bulletin)
+        guard !bulletins.isEmpty else { throw HTTPFailure.invalidResponse }
+        let report = SeasonReport(bulletins: bulletins, unreadable: results.filter(\.failed).count)
+        return Remote(value: report, stale: results.contains { $0.stale })
+    }
+
+    func dust(policy: NetworkPolicy, now: Date = Date()) async throws -> Remote<DustChart> {
+        let listURL = URL(string: "https://www.data.jma.go.jp/env/kosa/fcst/list_js/s_jpjp_list.js")!
+        let list = try await http.get(url: listURL, ttl: TTL.overview, policy: policy)
+        guard let script = String(data: list.data, encoding: .utf8),
+              let picked = DustChartParser.selection(from: script, now: now),
+              let imageURL = DustChartParser.imageURL(stamp: picked.stamp) else {
+            throw HTTPFailure.invalidResponse
+        }
+        let image = try await http.get(url: imageURL, ttl: TTL.overview, policy: policy)
+        guard image.data.starts(with: Data([0x89, 0x50, 0x4E, 0x47])) else { throw HTTPFailure.invalidResponse }
+        let chart = DustChart(image: image.data, valid: picked.valid, kind: picked.kind)
+        return Remote(value: chart, stale: list.stale || image.stale)
+    }
+
+    private func seasonBulletin(_ term: String, policy: NetworkPolicy) async -> (bulletin: SeasonBulletin?, stale: Bool, failed: Bool) {
+        guard let url = URL(string: "https://www.jma.go.jp/bosai/season/data/\(term)/010000.json") else {
+            return (nil, false, true)
+        }
+        do {
+            let payload = try await http.get(url: url, ttl: TTL.overview, policy: policy)
+            guard let bulletin = SeasonParser.bulletin(payload.data) else { return (nil, payload.stale, true) }
+            return (bulletin, payload.stale, false)
+        } catch {
+            return (nil, false, true)
+        }
+    }
 }
 
 struct WarningRepository: Sendable {

@@ -1,5 +1,328 @@
 import Foundation
 
+struct TyphoonStatus: Equatable, Sendable {
+    var numbers: [String]
+    var unreadCount: Int
+    var isEmptyList: Bool
+}
+
+enum TyphoonParser {
+    /// `[]` means the typhoon page has no current target. A failed download is not this value.
+    static func status(from data: Data) -> TyphoonStatus? {
+        guard let rows = try? JSONSerialization.jsonObject(with: data) as? [Any] else { return nil }
+        var numbers: [String] = []
+        var unread = 0
+        for row in rows {
+            guard let object = row as? [String: Any] else {
+                unread += 1
+                continue
+            }
+            if let number = numberText(object["typhoonNumber"]) {
+                numbers.append(number)
+            } else {
+                unread += 1
+            }
+        }
+        return TyphoonStatus(numbers: numbers, unreadCount: unread, isEmptyList: rows.isEmpty)
+    }
+
+    private static func numberText(_ value: Any?) -> String? {
+        if let text = value as? String, !text.isEmpty { return text }
+        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+            return number.stringValue
+        }
+        return nil
+    }
+}
+
+struct WarningProbabilityLine: Equatable, Sendable, Identifiable {
+    var area: String
+    var kind: String
+    var time: Date
+    var value: String
+    var id: String
+}
+
+struct WarningProbabilityBulletin: Equatable, Sendable {
+    var officeName: String
+    var issuedAt: Date?
+    var notable: [WarningProbabilityLine]
+    var noneCount: Int
+    var isStale: Bool
+    var unreadCount: Int
+}
+
+enum WarningProbabilityParser {
+    /// Keeps the original words such as なし. An empty string is a blank cell, not なし. A non-array is a failure.
+    static func bulletin(_ data: Data, names: [String: String], now: Date) -> WarningProbabilityBulletin? {
+        guard let reports = JSONValue.array(data) else { return nil }
+        var office = ""
+        var issued: Date?
+        var notable: [WarningProbabilityLine] = []
+        var noneCount = 0
+        var unread = 0
+        for report in reports {
+            guard let item = report as? [String: Any] else {
+                unread += 1
+                continue
+            }
+            if office.isEmpty { office = JSONValue.text(item["publishingOffice"]) ?? "" }
+            if let moment = JSONValue.text(item["reportDatetime"]).flatMap(JMATime.parseISO) {
+                if issued == nil || moment > issued! { issued = moment }
+            }
+            for series in item["timeSeries"] as? [Any] ?? [] {
+                guard let row = series as? [String: Any] else {
+                    unread += 1
+                    continue
+                }
+                let rawTimes = row["timeDefines"] as? [Any] ?? []
+                let times = rawTimes.map { JSONValue.text($0).flatMap(JMATime.parseISO) }
+                for area in row["areas"] as? [Any] ?? [] {
+                    guard let place = area as? [String: Any] else {
+                        unread += 1
+                        continue
+                    }
+                    let code = JSONValue.text(place["code"]) ?? ""
+                    let areaName = names[code] ?? code
+                    for property in place["properties"] as? [Any] ?? [] {
+                        guard let field = property as? [String: Any],
+                              let kind = JSONValue.text(field["type"]),
+                              kind.contains("警報級") else { continue }
+                        guard let values = field["probabilities"] as? [Any], values.count == times.count else {
+                            unread += 1
+                            continue
+                        }
+                        for (index, value) in values.enumerated() {
+                            if value is NSNull { continue }
+                            guard let text = value as? String else {
+                                unread += 1
+                                continue
+                            }
+                            if text.isEmpty { continue }
+                            if text == "なし" {
+                                noneCount += 1
+                                continue
+                            }
+                            guard let time = times[index] else {
+                                unread += 1
+                                continue
+                            }
+                            notable.append(WarningProbabilityLine(
+                                area: areaName,
+                                kind: kind,
+                                time: time,
+                                value: text,
+                                id: "\(code)|\(kind)|\(time.timeIntervalSince1970)|\(text)"
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+        let stale = issued.map { now.timeIntervalSince($0) > 24 * 60 * 60 } ?? true
+        return WarningProbabilityBulletin(
+            officeName: office,
+            issuedAt: issued,
+            notable: notable,
+            noneCount: noneCount,
+            isStale: stale,
+            unreadCount: unread
+        )
+    }
+}
+
+struct SurfaceChart: Equatable, Sendable {
+    var image: Data
+    var reference: Date?
+    var filename: String
+}
+
+enum WeatherChartParser {
+    /// The last color chart in `near.now`. The reference time is the UTC stamp immediately before `_MET`.
+    static func latestJapanColor(from data: Data) -> (filename: String, reference: Date?)? {
+        guard let root = JSONValue.object(data),
+              let near = root["near"] as? [String: Any],
+              let names = near["now"] as? [String],
+              let filename = names.last,
+              filename.hasSuffix(".png"),
+              !filename.contains("/"),
+              !filename.contains("..") else { return nil }
+        return (filename, reference(in: filename))
+    }
+
+    static func reference(in filename: String) -> Date? {
+        guard let range = filename.range(of: "_MET") else { return nil }
+        let digits = filename[..<range.lowerBound].suffix(14)
+        guard digits.count == 14, digits.allSatisfy(\.isNumber) else { return nil }
+        return JMATime.parseUTCKey(String(digits))
+    }
+}
+
+struct SeasonLine: Equatable, Sendable, Identifiable {
+    var kind: String
+    var text: String
+    var id: String
+}
+
+struct SeasonBulletin: Equatable, Sendable, Identifiable {
+    var id: String
+    var term: String
+    var office: String
+    var issuedAt: Date?
+    var headline: String
+    var situation: String
+    var lines: [SeasonLine]
+    var nextNote: String
+}
+
+struct SeasonReport: Equatable, Sendable {
+    var bulletins: [SeasonBulletin]
+    var unreadable: Int
+}
+
+enum SeasonParser {
+    /// National text only. The three-number class probabilities are omitted because their order is not named in this file.
+    static func bulletin(_ data: Data) -> SeasonBulletin? {
+        guard let root = JSONValue.object(data) else { return nil }
+        let duration = JSONValue.text(root["targetDuration"]) ?? ""
+        guard ["P1M", "P3M", "P6M"].contains(duration) else { return nil }
+        let headline = JSONValue.text(root["headlineText"]) ?? ""
+        let situation = nationalSituation(root)
+        let lines = nationalLines(root)
+        if headline.isEmpty && situation.isEmpty && lines.isEmpty { return nil }
+        return SeasonBulletin(
+            id: duration,
+            term: termName(root, duration: duration),
+            office: JSONValue.text(root["publishingOffice"]) ?? "",
+            issuedAt: JSONValue.text(root["reportDatetime"]).flatMap(JMATime.parseISO),
+            headline: headline,
+            situation: situation,
+            lines: lines,
+            nextNote: nextNote(root, duration: duration)
+        )
+    }
+
+    private static func termName(_ root: [String: Any], duration: String) -> String {
+        for info in root["metInfos"] as? [Any] ?? [] {
+            guard let row = info as? [String: Any],
+                  JSONValue.text(row["duration"]) == duration,
+                  let name = JSONValue.text(row["termName"]), !name.isEmpty else { continue }
+            return name
+        }
+        return ""
+    }
+
+    private static func nationalSituation(_ root: [String: Any]) -> String {
+        for info in root["metInfos"] as? [Any] ?? [] {
+            guard let row = info as? [String: Any] else { continue }
+            for item in row["items"] as? [Any] ?? [] {
+                guard let area = item as? [String: Any], isNational(area) else { continue }
+                let feature = area["feature"] as? [String: Any] ?? [:]
+                if let text = JSONValue.text(feature["situation"]), !text.isEmpty { return text }
+            }
+        }
+        return ""
+    }
+
+    private static func nationalLines(_ root: [String: Any]) -> [SeasonLine] {
+        var lines: [SeasonLine] = []
+        for info in root["timeInfos"] as? [Any] ?? [] {
+            guard let area = info as? [String: Any], isNational(area) else { continue }
+            let feature = area["feature"] as? [String: Any] ?? [:]
+            for element in feature["elements"] as? [Any] ?? [] {
+                guard let row = element as? [String: Any] else { continue }
+                let kind = JSONValue.text(row["kind"]) ?? ""
+                for entry in row["texts"] as? [Any] ?? [] {
+                    guard let textRow = entry as? [String: Any],
+                          let text = JSONValue.text(textRow["text"]), !text.isEmpty else { continue }
+                    lines.append(SeasonLine(kind: kind, text: text, id: "\(lines.count)"))
+                }
+            }
+        }
+        return lines
+    }
+
+    private static func nextNote(_ root: [String: Any], duration: String) -> String {
+        let needle: String
+        switch duration {
+        case "P1M": needle = "１か月"
+        case "P3M": needle = "３か月"
+        default: return ""
+        }
+        for item in root["additionalInfos"] as? [Any] ?? [] {
+            guard let row = item as? [String: Any],
+                  let target = JSONValue.text(row["target"]), target.contains(needle),
+                  let text = JSONValue.text(row["text"]), !text.isEmpty else { continue }
+            return text
+        }
+        return ""
+    }
+
+    private static func isNational(_ area: [String: Any]) -> Bool {
+        JSONValue.text(area["areaCode"]) == "010000" || JSONValue.text(area["areaName"]) == "全国"
+    }
+}
+
+enum DustKind: String, Equatable, Sendable {
+    case analysis = "解析"
+    case forecast = "予測"
+}
+
+struct DustSelection: Equatable, Sendable {
+    var stamp: String
+    var valid: Date
+    var kind: DustKind
+}
+
+struct DustChart: Equatable, Sendable {
+    var image: Data
+    var valid: Date
+    var kind: DustKind
+}
+
+enum DustChartParser {
+    /// Stamps in the list script are the digits the dust page prints as Japan local time.
+    static func selection(from script: String, now: Date) -> DustSelection? {
+        let analyses = dated(stamps(named: "imgAnly", in: script))
+        if let latest = analyses.filter({ $0.date <= now }).max(by: { $0.date < $1.date }) {
+            return DustSelection(stamp: latest.stamp, valid: latest.date, kind: .analysis)
+        }
+        let forecasts = dated(stamps(named: "imgFcst", in: script))
+        if let soon = forecasts.filter({ $0.date >= now }).min(by: { $0.date < $1.date }) {
+            return DustSelection(stamp: soon.stamp, valid: soon.date, kind: .forecast)
+        }
+        if let latest = forecasts.max(by: { $0.date < $1.date }) {
+            return DustSelection(stamp: latest.stamp, valid: latest.date, kind: .forecast)
+        }
+        return nil
+    }
+
+    static func imageURL(stamp: String) -> URL? {
+        guard stamp.count == 12, stamp.allSatisfy(\.isNumber) else { return nil }
+        return URL(string: "https://www.data.jma.go.jp/env/kosa/fcst/img/surf/jp/\(stamp)_kosafcst-s_jp_jp.png")
+    }
+
+    private static func stamps(named name: String, in script: String) -> [String] {
+        guard let start = script.range(of: name) else { return [] }
+        let rest = script[start.upperBound...]
+        let end = rest.range(of: "var ")?.lowerBound ?? rest.endIndex
+        let body = String(rest[..<end])
+        guard let regex = try? NSRegularExpression(pattern: "\"(\\d{12})\"") else { return [] }
+        let range = NSRange(body.startIndex..., in: body)
+        return regex.matches(in: body, range: range).compactMap { match in
+            guard let slice = Range(match.range(at: 1), in: body) else { return nil }
+            return String(body[slice])
+        }
+    }
+
+    private static func dated(_ stamps: [String]) -> [(stamp: String, date: Date)] {
+        stamps.compactMap { stamp in
+            guard let date = JMATime.parseKey(stamp + "00") else { return nil }
+            return (stamp, date)
+        }
+    }
+}
+
 enum JMAParser {
     static func stations(_ data: Data) -> [Station] {
         guard let root = JSONValue.object(data) else { return [] }

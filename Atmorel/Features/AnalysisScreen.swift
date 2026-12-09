@@ -155,7 +155,9 @@ struct AnalysisScreen: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("モデルを重ねる")
                 .font(.title3.weight(.medium))
-            Text("同じ時刻の予報だけを重ねます。欠けた値は補いません。")
+            Text(model.metric.isDaily
+                ? "日ごとの最高または最低です。時刻の気温とは別です。空の日は補いません。"
+                : "同じ時刻の予報だけを重ねます。欠けた値は補いません。")
                 .font(.subheadline)
                 .foregroundStyle(Palette.secondary)
             ScrollView(.horizontal, showsIndicators: false) {
@@ -188,7 +190,7 @@ struct AnalysisScreen: View {
                         .font(.subheadline)
                         .foregroundStyle(Palette.secondary)
                 } else {
-                    ModelChart(title: bundle.metric.title, unit: bundle.metric.unit, series: shown.series, zone: places.selected?.timeZone ?? .current)
+                    ModelChart(title: bundle.metric.title, unit: bundle.metric.unit, series: shown.series, zone: places.selected?.timeZone ?? .current, byDay: bundle.metric.isDaily)
                 }
                 if !bundle.missing.isEmpty {
                     Text(verbatim: "値が無いモデル: \(bundle.missing.map(ForecastModelName.short).joined(separator: "、"))")
@@ -452,8 +454,16 @@ struct AnalysisScreen: View {
     }
 
     private func visible(_ bundle: ComparisonBundle) -> ComparisonBundle {
-        let end = Date().addingTimeInterval(TimeInterval(model.window.rawValue * 3600))
-        let start = Date().addingTimeInterval(-3600)
+        let now = Date()
+        let end = now.addingTimeInterval(TimeInterval(model.window.rawValue * 3600))
+        let start: Date
+        if bundle.metric.isDaily {
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = places.selected?.timeZone ?? .current
+            start = calendar.startOfDay(for: now)
+        } else {
+            start = now.addingTimeInterval(-3600)
+        }
         let series = bundle.series
             .filter { !model.hiddenModels.contains($0.id) }
             .map { item in

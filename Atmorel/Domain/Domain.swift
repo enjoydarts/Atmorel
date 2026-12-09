@@ -560,12 +560,21 @@ struct ComparisonBundle: Equatable, Sendable {
 }
 
 enum ComparisonMetric: String, CaseIterable, Identifiable, Sendable {
-    case temperature, precipitation, probability, wind, gust, humidity, pressure, cloud, snow
+    case temperature, high, low, precipitation, probability, wind, gust, humidity, pressure, cloud, snow
     var id: String { rawValue }
+
+    var isDaily: Bool {
+        switch self {
+        case .high, .low: true
+        default: false
+        }
+    }
 
     var title: String {
         switch self {
         case .temperature: return String(localized: "気温")
+        case .high: return String(localized: "日最高")
+        case .low: return String(localized: "日最低")
         case .precipitation: return String(localized: "降水量")
         case .probability: return String(localized: "降水確率")
         case .wind: return String(localized: "風速")
@@ -579,7 +588,7 @@ enum ComparisonMetric: String, CaseIterable, Identifiable, Sendable {
 
     var unit: String {
         switch self {
-        case .temperature: return "°C"
+        case .temperature, .high, .low: return "°C"
         case .precipitation: return "mm"
         case .probability, .humidity, .cloud: return "%"
         case .wind, .gust: return "m/s"
@@ -591,6 +600,8 @@ enum ComparisonMetric: String, CaseIterable, Identifiable, Sendable {
     var hourlyKey: String {
         switch self {
         case .temperature: return "temperature_2m"
+        case .high: return "temperature_2m_max"
+        case .low: return "temperature_2m_min"
         case .precipitation: return "precipitation"
         case .probability: return "precipitation_probability"
         case .wind: return "wind_speed_10m"
@@ -642,7 +653,7 @@ enum ForecastSpread {
         guard let mean = summary.meanRange, mean.isFinite, summary.comparableHours > 0 else { return nil }
         let close: Double
         switch metric {
-        case .temperature, .wind, .gust: close = 1
+        case .temperature, .high, .low, .wind, .gust: close = 1
         case .precipitation, .snow: close = 0.4
         case .probability, .humidity, .cloud: close = 10
         case .pressure: close = 2
@@ -1192,9 +1203,15 @@ enum ChanceMatch {
 
 enum OfficialLinks {
     static let nowcast = URL(string: "https://www.jma.go.jp/bosai/nowc/")!
+    static let shortRain = URL(string: "https://www.jma.go.jp/bosai/kaikotan/")!
+    static let snow = URL(string: "https://www.jma.go.jp/bosai/snow/")!
     static let warnings = URL(string: "https://www.jma.go.jp/bosai/warning/")!
     static let portal = URL(string: "https://www.jma.go.jp/bosai/")!
     static let weatherMap = URL(string: "https://www.jma.go.jp/bosai/weather_map/")!
+    static let satelliteMap = URL(string: "https://www.jma.go.jp/bosai/map.html")!
+    static let typhoon = URL(string: "https://www.jma.go.jp/bosai/typhoon/")!
+    static let season = URL(string: "https://www.jma.go.jp/bosai/map.html#contents=season")!
+    static let dust = URL(string: "https://www.data.jma.go.jp/env/kosa/fcst/")!
     static let forecast = URL(string: "https://www.jma.go.jp/bosai/forecast/")!
     static let openMeteo = URL(string: "https://open-meteo.com/")!
     static let openMeteoTerms = URL(string: "https://open-meteo.com/en/terms")!

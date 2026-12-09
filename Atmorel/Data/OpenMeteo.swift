@@ -72,7 +72,11 @@ enum OpenMeteo {
     static func comparisonURL(latitude: Double, longitude: Double, metric: ComparisonMetric, days: Int) -> URL? {
         var items = baseItems(latitude: latitude, longitude: longitude)
         items.append(URLQueryItem(name: "forecast_days", value: String(max(1, min(days, 16)))))
-        items.append(URLQueryItem(name: "hourly", value: metric.hourlyKey))
+        if metric.isDaily {
+            items.append(URLQueryItem(name: "daily", value: metric.hourlyKey))
+        } else {
+            items.append(URLQueryItem(name: "hourly", value: metric.hourlyKey))
+        }
         items.append(URLQueryItem(name: "models", value: comparisonModels.joined(separator: ",")))
         return url(forecastRoot, items)
     }
@@ -207,13 +211,19 @@ enum OpenMeteo {
     static func parseComparison(_ data: Data, metric: ComparisonMetric, fetchedAt: Date) -> ComparisonBundle? {
         guard let root = JSONValue.object(data), root["reason"] == nil else { return nil }
         let offset = JSONValue.integer(root["utc_offset_seconds"]) ?? 0
-        guard let hourly = root["hourly"] as? [String: Any] else { return nil }
-        let times = (JSONValue.textArray(hourly["time"]) ?? []).compactMap { date($0, offset: offset) }
+        let tableName = metric.isDaily ? "daily" : "hourly"
+        guard let table = root[tableName] as? [String: Any] else { return nil }
+        let units = root["\(tableName)_units"] as? [String: Any]
+        if metric == .temperature || metric == .high || metric == .low,
+           let unit = JSONValue.text(units?[metric.hourlyKey]), !unit.contains("C") {
+            return nil
+        }
+        let times = (JSONValue.textArray(table["time"]) ?? []).compactMap { date($0, offset: offset) }
         var series: [ComparisonSeries] = []
         var missing: [String] = []
         for model in comparisonModels {
             let key = "\(metric.hourlyKey)_\(model)"
-            guard let column = JSONValue.numbers(hourly[key]) else {
+            guard let column = JSONValue.numbers(table[key]) else {
                 missing.append(model)
                 continue
             }

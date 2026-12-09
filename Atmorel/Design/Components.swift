@@ -277,6 +277,7 @@ struct ModelChart: View {
     var unit: String
     var series: [ComparisonSeries]
     var zone: TimeZone
+    var byDay = false
     @State private var selected: Date?
 
     var body: some View {
@@ -352,12 +353,17 @@ struct ModelChart: View {
     }
 
     private var selectedText: String {
-        guard let selected else { return String(localized: "グラフを触ると同じ時刻の値を表示します") }
+        guard let selected else {
+            return byDay
+                ? String(localized: "グラフを触ると同じ日の値を表示します")
+                : String(localized: "グラフを触ると同じ時刻の値を表示します")
+        }
         let parts = series.map { item -> String in
             let value = item.points.min { abs($0.time.timeIntervalSince(selected)) < abs($1.time.timeIntervalSince(selected)) }?.value
             return "\(ForecastModelName.short(item.id)) \(Measure.number(value, digits: 1))"
         }
-        return Clock.hour(selected, zone: zone) + "  " + parts.joined(separator: "  ")
+        let label = byDay ? Clock.day(selected, zone: zone) : Clock.hour(selected, zone: zone)
+        return label + "  " + parts.joined(separator: "  ")
     }
 
     private var envelope: [(time: Date, low: Double, high: Double, middle: Double)] {

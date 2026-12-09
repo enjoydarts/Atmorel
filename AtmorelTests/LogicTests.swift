@@ -75,6 +75,122 @@ final class LogicTests: XCTestCase {
         XCTAssertNil(PlaceContrast.sentence([row, PlaceSnapshot(id: UUID(), name: "欠測", zoneID: zone.identifier, valid: nil, temperature: nil, apparent: nil, maximum: nil, minimum: nil, probability: nil, precipitation: nil, dayPrecipitation: nil, wind: nil, gust: nil, snowDepth: nil, aqi: nil, sunrise: nil, sunset: nil, modelID: nil)], moment: .afternoon))
     }
 
+    func testHimawariKeepsTenMinuteJapanTimes() throws {
+        let json = """
+        [{"basetime":"20261208154500","validtime":"20261208154500"},{"basetime":"20261208154730","validtime":"20261208154730"},{"basetime":"20261208155000","validtime":"20261208155000"}]
+        """.data(using: .utf8)!
+        let frames = HimawariParser.frames(from: json)
+        XCTAssertEqual(frames.map(\.basetime), ["20261208155000"])
+        let tile = try XCTUnwrap(HimawariTiles.tile(time: "20261208155000", band: .infrared, z: 6, x: 56, y: 25))
+        XCTAssertEqual(tile.absoluteString, "https://www.jma.go.jp/bosai/himawari/data/satimg/20261208155000/jp/20261208155000/B13/TBB/6/56/25.jpg")
+        let visible = try XCTUnwrap(HimawariTiles.tile(time: "20261208155000", band: .visible, z: 6, x: 56, y: 25))
+        XCTAssertTrue(visible.absoluteString.hasSuffix("/B03/ALBD/6/56/25.jpg"))
+        let color = try XCTUnwrap(HimawariTiles.tile(time: "20261208155000", band: .color, z: 6, x: 56, y: 25))
+        XCTAssertTrue(color.absoluteString.contains("/REP/ETC/6/56/25.jpg"))
+        XCTAssertNil(HimawariTiles.tile(time: "20261208155000", band: .visible, z: 5, x: 1, y: 1))
+    }
+
+    func testDailyComparisonKeepsNullDays() throws {
+        let json = """
+        {"utc_offset_seconds":32400,"daily_units":{"temperature_2m_max":"°C"},"daily":{"time":["2026-12-09","2026-12-10","2026-12-11"],"temperature_2m_max_jma_msm":[12.6,8.3,null],"temperature_2m_max_jma_gsm":[13.9,10.9,13.0],"temperature_2m_max_icon_global":[null,null,null]}}
+        """.data(using: .utf8)!
+        let bundle = try XCTUnwrap(OpenMeteo.parseComparison(json, metric: .high, fetchedAt: Date()))
+        let msm = try XCTUnwrap(bundle.series.first { $0.id == "jma_msm" })
+        XCTAssertEqual(msm.points.map(\.value), [12.6, 8.3, nil])
+        XCTAssertEqual(bundle.series.first { $0.id == "jma_gsm" }?.points.map(\.value), [13.9, 10.9, 13.0])
+        XCTAssertTrue(bundle.missing.contains("icon_global"))
+        XCTAssertTrue(bundle.missing.contains("ecmwf_ifs025"))
+        let url = try XCTUnwrap(OpenMeteo.comparisonURL(latitude: 35.681, longitude: 139.767, metric: .low, days: 3))
+        XCTAssertTrue(url.query?.contains("daily=temperature_2m_min") == true)
+        XCTAssertFalse(url.query?.contains("hourly=") == true)
+        let fahrenheit = """
+        {"utc_offset_seconds":0,"daily_units":{"temperature_2m_max":"°F"},"daily":{"time":["2026-12-09"],"temperature_2m_max_jma_msm":[55]}}
+        """.data(using: .utf8)!
+        XCTAssertNil(OpenMeteo.parseComparison(fahrenheit, metric: .high, fetchedAt: Date()))
+    }
+
+    func testWarningProbabilityKeepsOriginalWords() throws {
+        let json = """
+        [{"reportDatetime":"2026-05-28T11:00:00+09:00","publishingOffice":"気象庁","timeSeries":[{"timeDefines":["2026-05-29T00:00:00+09:00"],"areas":[{"code":"130010","properties":[{"type":"雨の警報級の可能性","probabilities":["高"]},{"type":"雪の警報級の可能性","probabilities":["なし"]},{"type":"風（風雪）の警報級の可能性","probabilities":[""]},{"type":"２４時間最大雨量","probabilities":["50"]}]}]}]}]
+        """.data(using: .utf8)!
+        let now = try XCTUnwrap(JMATime.parseISO("2026-12-09T01:00:00+09:00"))
+        let bulletin = try XCTUnwrap(WarningProbabilityParser.bulletin(json, names: ["130010": "東京"], now: now))
+        XCTAssertTrue(bulletin.isStale)
+        XCTAssertEqual(bulletin.officeName, "気象庁")
+        XCTAssertEqual(bulletin.notable.map(\.value), ["高"])
+        XCTAssertEqual(bulletin.notable.first?.area, "東京")
+        XCTAssertEqual(bulletin.notable.first?.kind, "雨の警報級の可能性")
+        XCTAssertEqual(bulletin.noneCount, 1)
+        XCTAssertEqual(bulletin.unreadCount, 0)
+        XCTAssertNil(WarningProbabilityParser.bulletin(Data("{}".utf8), names: [:], now: now))
+        let empty = try XCTUnwrap(WarningProbabilityParser.bulletin(Data("[]".utf8), names: [:], now: now))
+        XCTAssertTrue(empty.notable.isEmpty)
+        XCTAssertEqual(empty.noneCount, 0)
+    }
+
+    func testWeatherChartUsesTheLatestColorFile() throws {
+        let json = """
+        {"near":{"now":["older.png","20261208140430_0_Z__C_010000_20261208120000_MET_CHT.png"]}}
+        """.data(using: .utf8)!
+        let picked = try XCTUnwrap(WeatherChartParser.latestJapanColor(from: json))
+        XCTAssertEqual(picked.filename, "20261208140430_0_Z__C_010000_20261208120000_MET_CHT.png")
+        XCTAssertEqual(picked.reference, JMATime.parseUTCKey("20261208120000"))
+        XCTAssertNil(WeatherChartParser.latestJapanColor(from: Data("[]".utf8)))
+        XCTAssertNil(WeatherChartParser.latestJapanColor(from: Data("{\"near\":{\"now\":[\"../secret.png\"]}}".utf8)))
+    }
+
+    func testSeasonBulletinKeepsNationalText() throws {
+        let json = """
+        {"publishingOffice":"気象庁","reportDatetime":"2026-12-03T14:30:00+09:00","headlineText":"　見出し","targetDuration":"P1M","metInfos":[{"duration":"P1M","termName":"向こう１か月","items":[{"areaCode":"010000","areaName":"全国","feature":{"situation":"　本文"}},{"areaCode":"020200","areaName":"東日本","feature":{"situation":"地方は出さない"}}]}],"timeInfos":[{"areaCode":"010000","areaName":"全国","feature":{"elements":[{"kind":"気温","texts":[{"text":"１週目は高い確率８０％です。"}]}]}}],"additionalInfos":[{"target":"１か月予報","text":"次回は１２月１０日"},{"target":"３か月予報","text":"別の予告"}]}
+        """.data(using: .utf8)!
+        let bulletin = try XCTUnwrap(SeasonParser.bulletin(json))
+        XCTAssertEqual(bulletin.term, "向こう１か月")
+        XCTAssertEqual(bulletin.headline, "　見出し")
+        XCTAssertEqual(bulletin.situation, "　本文")
+        XCTAssertEqual(bulletin.lines.map(\.text), ["１週目は高い確率８０％です。"])
+        XCTAssertEqual(bulletin.nextNote, "次回は１２月１０日")
+        XCTAssertNil(SeasonParser.bulletin(Data("{}".utf8)))
+        XCTAssertNil(SeasonParser.bulletin(Data("{\"targetDuration\":\"P1M\"}".utf8)))
+    }
+
+    func testDustChartPrefersTheLatestAnalysis() throws {
+        let script = """
+        var imgFcst = new Array();
+        imgFcst[i++] = "202612090600";
+        imgFcst[i++] = "202612090300";
+        var imgAnly = new Array();
+        imgAnly[n++] = "202612082100";
+        imgAnly[n++] = "202612081800";
+        """
+        let now = try XCTUnwrap(JMATime.parseKey("20261209064500"))
+        let picked = try XCTUnwrap(DustChartParser.selection(from: script, now: now))
+        XCTAssertEqual(picked.kind, .analysis)
+        XCTAssertEqual(picked.stamp, "202612082100")
+        let url = try XCTUnwrap(DustChartParser.imageURL(stamp: picked.stamp))
+        XCTAssertEqual(url.absoluteString, "https://www.data.jma.go.jp/env/kosa/fcst/img/surf/jp/202612082100_kosafcst-s_jp_jp.png")
+        let early = try XCTUnwrap(JMATime.parseKey("20261208000000"))
+        let forecastOnly = """
+        var imgFcst = new Array();
+        imgFcst[i++] = "202612090600";
+        var imgAnly = new Array();
+        """
+        let forecast = try XCTUnwrap(DustChartParser.selection(from: forecastOnly, now: early))
+        XCTAssertEqual(forecast.kind, .forecast)
+        XCTAssertEqual(forecast.stamp, "202612090600")
+        XCTAssertNil(DustChartParser.imageURL(stamp: "../secret"))
+    }
+
+    func testTyphoonEmptyListIsNotAFailure() throws {
+        let empty = try XCTUnwrap(TyphoonParser.status(from: Data("[]".utf8)))
+        XCTAssertTrue(empty.isEmptyList)
+        XCTAssertTrue(empty.numbers.isEmpty)
+        let named = try XCTUnwrap(TyphoonParser.status(from: Data("[{\"typhoonNumber\":\"2412\"},{}]".utf8)))
+        XCTAssertEqual(named.numbers, ["2412"])
+        XCTAssertEqual(named.unreadCount, 1)
+        XCTAssertFalse(named.isEmptyList)
+        XCTAssertNil(TyphoonParser.status(from: Data("{}".utf8)))
+    }
+
     func testOverviewDiffKeepsTheOriginalLines() {
         let changes = TextDiff.changes(before: "そのまま\n雨", after: "そのまま\n晴れ")
         XCTAssertEqual(changes.map(\.line), ["雨", "晴れ"])
@@ -434,6 +550,55 @@ final class LogicTests: XCTestCase {
         XCTAssertNil(RadarTiles.tile(basetime: "bad", validtime: "20261208124000", z: 8, x: 1, y: 1))
     }
 
+    func testThunderAndTornadoUseTheNamedNowcastTiles() throws {
+        let list = """
+        [{"basetime":"20261208224000","validtime":"20261208224000","elements":["thns","trns","liden"]},
+         {"basetime":"20261209014000","validtime":"20261209024000","elements":["thns","trns"]},
+         {"basetime":"20261209014000","validtime":"20261209015000","elements":["liden"]}]
+        """.data(using: .utf8)!
+        let thunder = RadarParser.frames(from: list, kind: .thunder)
+        XCTAssertEqual(thunder.map(\.validtime), ["20261208224000", "20261209024000"])
+        XCTAssertFalse(thunder[0].isForecast)
+        XCTAssertTrue(thunder[1].isForecast)
+        XCTAssertEqual(RadarParser.frames(from: list, kind: .tornado).count, 2)
+        XCTAssertTrue(RadarParser.frames(from: list, kind: .rain).isEmpty)
+        let tile = try XCTUnwrap(RadarTiles.tile(basetime: "20261208224000", validtime: "20261208224000", z: 9, x: 454, y: 201, kind: .thunder))
+        XCTAssertEqual(
+            tile.absoluteString,
+            "https://www.jma.go.jp/bosai/jmatile/data/nowc/20261208224000/none/20261208224000/surf/thns/9/454/201.png"
+        )
+        XCTAssertNil(RadarTiles.tile(basetime: "20261208224000", validtime: "20261208224000", z: 10, x: 1, y: 1, kind: .thunder))
+        XCTAssertNil(RadarTiles.tile(basetime: "20261208224000", validtime: "20261208224000", z: 10, x: 1, y: 1, kind: .tornado))
+        let rain = try XCTUnwrap(RadarTiles.tile(basetime: "20261208224000", validtime: "20261208224000", z: 10, x: 1, y: 1))
+        XCTAssertTrue(rain.absoluteString.hasSuffix("/hrpns/10/1/1.png"))
+    }
+
+    func testShortRainAndSnowUseTheirOwnTileRoots() throws {
+        let list = """
+        [{"basetime":"20261208133000","validtime":"20261208133000","elements":["rasrf"]},
+         {"basetime":"20261209010000","validtime":"20261209160000","elements":["rasrf","snowf03h"]},
+         {"basetime":"20261208010000","validtime":"20261208010000","elements":["snowd"]}]
+        """.data(using: .utf8)!
+        let rain = RadarParser.frames(from: list, element: ExtraMap.shortRain.element)
+        XCTAssertEqual(rain.map(\.validtime), ["20261208133000", "20261209160000"])
+        XCTAssertFalse(rain[0].isForecast)
+        XCTAssertTrue(rain[1].isForecast)
+        XCTAssertEqual(RadarParser.frames(from: list, element: ExtraMap.snowDepth.element).map(\.validtime), ["20261208010000"])
+        let shortTile = try XCTUnwrap(ExtraMap.shortRain.tile(basetime: "20261208133000", validtime: "20261208133000", z: 6, x: 56, y: 25))
+        XCTAssertEqual(
+            shortTile.absoluteString,
+            "https://www.jma.go.jp/bosai/jmatile/data/rasrf/20261208133000/none/20261208133000/surf/rasrf/6/56/25.png"
+        )
+        let snowTile = try XCTUnwrap(ExtraMap.snowDepth.tile(basetime: "20261208010000", validtime: "20261208010000", z: 8, x: 227, y: 100))
+        XCTAssertEqual(
+            snowTile.absoluteString,
+            "https://www.jma.go.jp/bosai/jmatile/data/snow/20261208010000/none/20261208010000/surf/snowd/8/227/100.png"
+        )
+        XCTAssertNil(ExtraMap.shortRain.tile(basetime: "20261208133000", validtime: "20261208133000", z: 3, x: 1, y: 1))
+        XCTAssertNil(ExtraMap.shortRain.tile(basetime: "20261208133000", validtime: "20261208133000", z: 11, x: 1, y: 1))
+        XCTAssertNil(ExtraMap.snowDepth.tile(basetime: "bad", validtime: "20261208010000", z: 6, x: 1, y: 1))
+    }
+
     private func place(_ name: String, zone: TimeZone) -> Place {
         Place(
             id: UUID(), name: name, detail: "", latitude: 35, longitude: 139,
@@ -469,6 +634,17 @@ final class LogicTests: XCTestCase {
 
     private func air(_ aqi: Double) -> AirReading {
         AirReading(fetchedAt: Date(), validAt: Date(), pm25: nil, pm10: nil, usAQI: aqi, europeanAQI: nil, pollen: [:])
+    }
+
+    func testDuoPostureFollowsTheHingeAndTheWindow() {
+        XCTAssertEqual(ScreenPosture.choose(width: 466, regular: false, hinge: .closed), .tabs)
+        XCTAssertEqual(ScreenPosture.choose(width: 402, regular: false, hinge: .none), .tabs)
+        XCTAssertEqual(ScreenPosture.choose(width: 440, regular: false, hinge: .open), .tabs)
+        XCTAssertEqual(ScreenPosture.choose(width: 1024, regular: true, hinge: .none), .sidebar)
+        XCTAssertEqual(ScreenPosture.choose(width: 951, regular: true, hinge: .open), .book)
+        XCTAssertEqual(ScreenPosture.choose(width: 669, regular: true, hinge: .open), .book)
+        XCTAssertEqual(ScreenPosture.choose(width: 951, regular: true, hinge: .partial), .tent)
+        XCTAssertEqual(ScreenPosture.choose(width: 951, regular: true, hinge: .closed), .sidebar)
     }
 }
 

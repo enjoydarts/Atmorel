@@ -1,10 +1,16 @@
 import SwiftUI
+import UIKit
 
 @MainActor
 @Observable
 final class OverviewModel {
     var article: LoadPhase<OverviewArticle> = .idle
     var table: LoadPhase<OfficeForecast> = .idle
+    var typhoon: LoadPhase<TyphoonStatus> = .idle
+    var chances: LoadPhase<WarningProbabilityBulletin> = .idle
+    var chart: LoadPhase<SurfaceChart> = .idle
+    var seasons: LoadPhase<SeasonReport> = .idle
+    var dust: LoadPhase<DustChart> = .idle
     var officeCode: String = ""
 
     func load(place: Place?, services: AppServices, preferences: Preferences, reload: Bool) async {
@@ -33,7 +39,12 @@ final class OverviewModel {
         let policy = services.paths.policy(reload: reload, wifiOnly: preferences.wifiOnly)
         async let articleJob: Void = loadArticle(services: services, policy: policy)
         async let tableJob: Void = loadTable(services: services, policy: policy)
-        _ = await (articleJob, tableJob)
+        async let typhoonJob: Void = loadTyphoon(services: services, policy: policy)
+        async let chanceJob: Void = loadChances(services: services, policy: policy)
+        async let chartJob: Void = loadChart(services: services, policy: policy)
+        async let seasonJob: Void = loadSeasons(services: services, policy: policy)
+        async let dustJob: Void = loadDust(services: services, policy: policy)
+        _ = await (articleJob, tableJob, typhoonJob, chanceJob, chartJob, seasonJob, dustJob)
     }
 
     private func loadArticle(services: AppServices, policy: NetworkPolicy) async {
@@ -59,6 +70,66 @@ final class OverviewModel {
             if !message.isEmpty { table = .failed(message, stale: previous) }
         }
     }
+
+    private func loadChances(services: AppServices, policy: NetworkPolicy) async {
+        let previous = chances.value
+        do {
+            let remote = try await services.overviews.warningChances(officeCode: officeCode, policy: policy)
+            guard !Task.isCancelled else { return }
+            chances = .loaded(remote.value, fetchedAt: Date(), stale: remote.stale)
+        } catch {
+            let message = UserMessage.describe(error)
+            if !message.isEmpty { chances = .failed(message, stale: previous) }
+        }
+    }
+
+    private func loadSeasons(services: AppServices, policy: NetworkPolicy) async {
+        let previous = seasons.value
+        do {
+            let remote = try await services.overviews.seasons(policy: policy)
+            guard !Task.isCancelled else { return }
+            seasons = .loaded(remote.value, fetchedAt: Date(), stale: remote.stale)
+        } catch {
+            let message = UserMessage.describe(error)
+            if !message.isEmpty { seasons = .failed(message, stale: previous) }
+        }
+    }
+
+    private func loadDust(services: AppServices, policy: NetworkPolicy) async {
+        let previous = dust.value
+        do {
+            let remote = try await services.overviews.dust(policy: policy)
+            guard !Task.isCancelled else { return }
+            dust = .loaded(remote.value, fetchedAt: Date(), stale: remote.stale)
+        } catch {
+            let message = UserMessage.describe(error)
+            if !message.isEmpty { dust = .failed(message, stale: previous) }
+        }
+    }
+
+    private func loadChart(services: AppServices, policy: NetworkPolicy) async {
+        let previous = chart.value
+        do {
+            let remote = try await services.overviews.surfaceChart(policy: policy)
+            guard !Task.isCancelled else { return }
+            chart = .loaded(remote.value, fetchedAt: Date(), stale: remote.stale)
+        } catch {
+            let message = UserMessage.describe(error)
+            if !message.isEmpty { chart = .failed(message, stale: previous) }
+        }
+    }
+
+    private func loadTyphoon(services: AppServices, policy: NetworkPolicy) async {
+        let previous = typhoon.value
+        do {
+            let remote = try await services.overviews.typhoons(policy: policy)
+            guard !Task.isCancelled else { return }
+            typhoon = .loaded(remote.value, fetchedAt: Date(), stale: remote.stale)
+        } catch {
+            let message = UserMessage.describe(error)
+            if !message.isEmpty { typhoon = .failed(message, stale: previous) }
+        }
+    }
 }
 
 struct OverviewScreen: View {
@@ -73,6 +144,15 @@ struct OverviewScreen: View {
             VStack(alignment: .leading, spacing: 28) {
                 officePicker
                 article
+                if places.selected?.isJapan == true {
+                    typhoonCard
+                    if !model.officeCode.isEmpty {
+                        chartCard
+                        dustCard
+                        chanceCard
+                        seasonCard
+                    }
+                }
                 history
                 week
                 links
@@ -173,6 +253,285 @@ struct OverviewScreen: View {
                 .foregroundStyle(Palette.secondary)
             SourceStamp(source: "気象庁", moment: Freshness.phrase(from: article.fetchedAt))
         }
+    }
+
+    private var typhoonCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 8) {
+                SectionTitle(title: "台風")
+                switch model.typhoon {
+                case .idle, .loading:
+                    ProgressView()
+                case .failed(let message, _):
+                    Text(message)
+                    Text("取得できないことを、発表なしとは書いていません。")
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                case .loaded(let status, _, _):
+                    if status.isEmptyList {
+                        Text("いま、対象の台風はありません。")
+                    } else {
+                        ForEach(status.numbers, id: \.self) { number in
+                            Text(verbatim: "台風番号 \(number)")
+                                .font(.body.weight(.semibold))
+                        }
+                        if status.unreadCount > 0 {
+                            Text(verbatim: "番号を読めない発表が \(status.unreadCount) 件あります。")
+                                .font(.subheadline)
+                        }
+                        Text("経路や階級は、この応答では確認できていないので出していません。")
+                            .font(.caption)
+                            .foregroundStyle(Palette.secondary)
+                    }
+                }
+                Link(destination: OfficialLinks.typhoon) {
+                    Label("気象庁の台風情報", systemImage: "arrow.up.right.square")
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    private var chartCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 8) {
+                SectionTitle(title: "地上天気図")
+                switch model.chart {
+                case .idle, .loading:
+                    ProgressView()
+                case .failed(let message, _):
+                    Text(message)
+                    Text("取得できないことを、天気図なしとは書いていません。")
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                case .loaded(let chart, _, _):
+                    if let image = UIImage(data: chart.image) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .accessibilityLabel(String(localized: "気象庁の地上天気図"))
+                    } else {
+                        Text("画像を表示できませんでした。")
+                    }
+                    Text("気象庁の地上天気図です。色の意味は図の中の凡例に従います。")
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let reference = chart.reference {
+                        Text(verbatim: "ファイル名の基準時刻 \(Clock.dateTime(reference, zone: JMATime.zone))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(Palette.secondary)
+                    }
+                }
+                Link(destination: OfficialLinks.weatherMap) {
+                    Label("気象庁の天気図", systemImage: "arrow.up.right.square")
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    private var chanceCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 8) {
+                SectionTitle(title: "警報級の可能性")
+                switch model.chances {
+                case .idle, .loading:
+                    ProgressView()
+                case .failed(let message, _):
+                    Text(message)
+                    Text("取得できないことを、発表なしとは書いていません。")
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                case .loaded(let bulletin, _, _):
+                    chanceBody(bulletin)
+                }
+                Link(destination: OfficialLinks.warnings) {
+                    Label("気象庁の警報・注意報", systemImage: "arrow.up.right.square")
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    private func chanceBody(_ bulletin: WarningProbabilityBulletin) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let issued = bulletin.issuedAt {
+                Text(verbatim: Clock.dateTime(issued, zone: JMATime.zone))
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(Palette.secondary)
+            } else {
+                Text("発表時刻を読めませんでした。")
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.secondary)
+            }
+            if bulletin.isStale {
+                Text("この発表は24時間より古いです。いまの状態とは限りません。")
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.navy)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if bulletin.notable.isEmpty && bulletin.noneCount == 0 {
+                Text("警報級の可能性の記載が空です。")
+                    .font(.body)
+            } else if bulletin.notable.isEmpty {
+                Text("記載のある区分は「なし」です。")
+                    .font(.body)
+            } else {
+                ForEach(bulletin.notable.prefix(12)) { line in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: "\(line.area)  \(line.kind)")
+                            .font(.subheadline.weight(.medium))
+                        Text(verbatim: "\(Clock.dateTime(line.time, zone: JMATime.zone))  \(line.value)")
+                            .font(.body)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if bulletin.notable.count > 12 {
+                    Text(verbatim: "ほか \(bulletin.notable.count - 12) 件あります。")
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                }
+                if bulletin.noneCount > 0 {
+                    Text("「なし」の区分は省略しています。")
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                }
+            }
+            if bulletin.unreadCount > 0 {
+                Text(verbatim: "読めない欄が \(bulletin.unreadCount) 件あります。")
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondary)
+            }
+            Text("文言は配信のままです。書き換えや要約はしていません。")
+                .font(.caption)
+                .foregroundStyle(Palette.secondary)
+        }
+    }
+
+    private var dustCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 8) {
+                SectionTitle(title: "黄砂")
+                switch model.dust {
+                case .idle, .loading:
+                    ProgressView()
+                case .failed(let message, _):
+                    Text(message)
+                    Text("取得できないことを、黄砂なしとは書いていません。")
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                case .loaded(let chart, _, _):
+                    if let image = UIImage(data: chart.image) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .accessibilityLabel(String(localized: "気象庁の黄砂の図"))
+                    } else {
+                        Text("画像を表示できませんでした。")
+                    }
+                    Text(verbatim: "\(chart.kind.rawValue)  \(Clock.dateTime(chart.valid, zone: JMATime.zone))")
+                        .font(.subheadline.monospacedDigit())
+                        .foregroundStyle(Palette.secondary)
+                    Text("地表付近の黄砂の図です。時刻は、気象庁の一覧がそのまま書いている日本時間です。色の意味は図の凡例に従います。")
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Link(destination: OfficialLinks.dust) {
+                    Label("気象庁の黄砂情報", systemImage: "arrow.up.right.square")
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    private var seasonCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 8) {
+                SectionTitle(title: "季節予報")
+                Text("全国の原文です。確率の三つ組は、並びの意味がこの応答に無いので出していません。")
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                switch model.seasons {
+                case .idle, .loading:
+                    ProgressView()
+                case .failed(let message, _):
+                    Text(message)
+                    Text("取得できないことを、予報なしとは書いていません。")
+                        .font(.caption)
+                        .foregroundStyle(Palette.secondary)
+                case .loaded(let report, _, _):
+                    ForEach(report.bulletins) { bulletin in
+                        seasonBody(bulletin)
+                    }
+                    if report.unreadable > 0 {
+                        Text(verbatim: "読めなかった期間が \(report.unreadable) 件あります。")
+                            .font(.caption)
+                            .foregroundStyle(Palette.secondary)
+                    }
+                }
+                Link(destination: OfficialLinks.season) {
+                    Label("気象庁の季節予報", systemImage: "arrow.up.right.square")
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    private func seasonBody(_ bulletin: SeasonBulletin) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !bulletin.term.isEmpty {
+                Text(verbatim: bulletin.term)
+                    .font(.headline)
+            }
+            if !bulletin.office.isEmpty {
+                Text(verbatim: bulletin.office)
+                    .font(.subheadline)
+                    .foregroundStyle(Palette.secondary)
+            }
+            if let issued = bulletin.issuedAt {
+                Text(verbatim: Clock.dateTime(issued, zone: JMATime.zone))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(Palette.secondary)
+            }
+            if !bulletin.headline.isEmpty {
+                Text(verbatim: bulletin.headline)
+                    .font(.body)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if !bulletin.situation.isEmpty {
+                Text(verbatim: bulletin.situation)
+                    .font(.body)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            ForEach(Array(bulletin.lines.prefix(8))) { line in
+                VStack(alignment: .leading, spacing: 2) {
+                    if !line.kind.isEmpty {
+                        Text(verbatim: line.kind)
+                            .font(.caption)
+                            .foregroundStyle(Palette.secondary)
+                    }
+                    Text(verbatim: line.text)
+                        .font(.body)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            if bulletin.lines.count > 8 {
+                Text(verbatim: "ほか \(bulletin.lines.count - 8) 件あります。全文は気象庁のページです。")
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondary)
+            }
+            if !bulletin.nextNote.isEmpty {
+                Text(verbatim: bulletin.nextNote)
+                    .font(.caption)
+                    .foregroundStyle(Palette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 4)
     }
 
     private var history: some View {

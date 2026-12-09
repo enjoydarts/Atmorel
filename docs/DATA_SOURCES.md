@@ -52,7 +52,16 @@ bosai の JSON は、気象庁サイト向けの配信であり、第三者向�
 | 官署・地域名 | `area.json`（58 官署。北海道は複数、鹿児島は 460100 と 460040、沖縄は 471000–474000） |
 | 警報 | `warning/{office}.json` |
 | 雨雲の時刻 | `jmatile/data/nowc/targetTimes_N1.json` と `targetTimes_N2.json`。時刻は UTC |
-| 雨雲タイル | `jmatile/data/nowc/{basetime}/none/{validtime}/surf/hrpns/{z}/{x}/{y}.png`。ズーム 4–10。`hrpns` だけ |
+| 雨雲タイル | `jmatile/data/nowc/{basetime}/none/{validtime}/surf/hrpns/{z}/{x}/{y}.png`。ズーム 4–10 |
+| 雷・竜巻の時刻 | `jmatile/data/nowc/targetTimes_N3.json`。`thns`（雷活動度）と `trns`（竜巻発生確度）の行だけ |
+| 雷・竜巻タイル | 雨雲と同じパスで要素が `thns` または `trns`。ズーム 4–9。`liden` は使わない |
+| 降水短時間 | `jmatile/data/rasrf/targetTimes.json` と `jmatile/data/rasrf/{basetime}/none/{validtime}/surf/rasrf/{z}/{x}/{y}.png`。ズーム 4–10 |
+| 積雪の深さ | `jmatile/data/snow/targetTimes.json` と `jmatile/data/snow/{basetime}/none/{validtime}/surf/snowd/{z}/{x}/{y}.png`。ズーム 4–10。`snowf03h` は使わない |
+| ひまわり | `himawari/data/satimg/targetTimes_jp.json` と `satimg/{time}/jp/{time}/<band>/6/{x}/{y}.jpg`。band は `B13/TBB`、`B03/ALBD`、`REP/ETC`。ズーム 6 のみ |
+| 天気図 | `weather_map/data/list.json` の `near.now` 末尾と `weather_map/data/png/{filename}` |
+| 警報級の可能性 | `probability/data/probability/{office}.json`。「警報級」を含む区分だけ |
+| 季節予報 | `season/data/P1M/010000.json`、`P3M/010000.json`、`P6M/010000.json`。全国の原文だけ |
+| 黄砂 | `https://www.data.jma.go.jp/env/kosa/fcst/list_js/s_jpjp_list.js` と `img/surf/jp/{YYYYMMDDHHNN}_kosafcst-s_jp_jp.png` |
 
 確認して 404 だったもの: いくつかの概況コード（`014030`、`470000`、`460000`）、週間概況として試した複数 URL、警報コード定数ファイル、テロップ定数。これらは推測で埋めず、公式ページへのリンクにしています。`010000`、`460000`、`470000` は `area.json` にありません。
 
@@ -64,4 +73,4 @@ bosai の JSON は、気象庁サイト向けの配信であり、第三者向�
 
 ## このアプリが作らないもの
 
-独自の予報、警報文の書き換え、欠測の 0 埋め、未知の天気コードの言葉への置き換え、です。雨雲は確認した `hrpns` タイルだけを表示し、雷・衛星・短時間降水のタイルは使いません。
+独自の予報、警報文の書き換え、欠測の 0 埋め、未知の天気コードの言葉への置き換え、です。雨雲は確認した `hrpns`、雷は `thns`、竜巻は `trns`、降水短時間は `rasrf`、積雪深は `snowd` です。ひまわりは確認した3バンドです。天気分布予報のタイルは見ましたが、凡例の区分を読む前なので使いません。

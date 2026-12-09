@@ -9,7 +9,11 @@ final class AtmorelUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["14.6°"].exists)
         app.buttons["settings-button"].tap()
         XCTAssertTrue(app.navigationBars["設定"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["位置情報"].exists || app.staticTexts["Location"].exists)
+        let location = app.staticTexts["位置情報"]
+        if !location.waitForExistence(timeout: 2) {
+            app.swipeUp()
+        }
+        XCTAssertTrue(location.waitForExistence(timeout: 5) || app.staticTexts["Location"].exists)
     }
 
     func testUseCurrentLocationSelectsAPlace() {

@@ -18,6 +18,41 @@ struct RadarSequence: Equatable, Sendable {
     }
 }
 
+/// Names come from the nowc page's own `nowc.properties` table, read 2026-12-09.
+/// `thns` is 雷活動度 and `trns` is 竜巻発生確度. Tiles use the same path as rain.
+enum NowcastKind: String, Sendable {
+    case rain = "hrpns"
+    case thunder = "thns"
+    case tornado = "trns"
+
+    /// Rain tiles exist through zoom 10. Thunder and tornado are published through zoom 9.
+    var maximumZoom: Int { self == .rain ? 10 : 9 }
+
+    var title: String {
+        switch self {
+        case .rain: String(localized: "雨雲")
+        case .thunder: String(localized: "雷")
+        case .tornado: String(localized: "竜巻")
+        }
+    }
+
+    var caption: String {
+        switch self {
+        case .rain: String(localized: "高解像度降水ナウキャストです。")
+        case .thunder: String(localized: "雷活動度です。4が最も強い区分です。雨の強さではありません。")
+        case .tornado: String(localized: "竜巻などの激しい突風の発生確度です。雨の強さではありません。")
+        }
+    }
+
+    var source: String {
+        switch self {
+        case .rain: "気象庁 高解像度降水ナウキャスト"
+        case .thunder: "気象庁 雷ナウキャスト"
+        case .tornado: "気象庁 竜巻ナウキャスト"
+        }
+    }
+}
+
 enum RadarTiles {
     static let root = URL(string: "https://www.jma.go.jp/bosai/jmatile/data/nowc")!
 
@@ -25,9 +60,9 @@ enum RadarTiles {
         URL(string: "\(root.absoluteString)/\(name)")
     }
 
-    static func tile(basetime: String, validtime: String, z: Int, x: Int, y: Int) -> URL? {
-        guard stamp(basetime), stamp(validtime), z >= 0, x >= 0, y >= 0 else { return nil }
-        return URL(string: "\(root.absoluteString)/\(basetime)/none/\(validtime)/surf/hrpns/\(z)/\(x)/\(y).png")
+    static func tile(basetime: String, validtime: String, z: Int, x: Int, y: Int, kind: NowcastKind = .rain) -> URL? {
+        guard stamp(basetime), stamp(validtime), (4...kind.maximumZoom).contains(z), x >= 0, y >= 0 else { return nil }
+        return URL(string: "\(root.absoluteString)/\(basetime)/none/\(validtime)/surf/\(kind.rawValue)/\(z)/\(x)/\(y).png")
     }
 
     private static func stamp(_ value: String) -> Bool {
@@ -47,14 +82,146 @@ enum RadarTiles {
     }()
 }
 
+struct SatelliteFrame: Identifiable, Equatable, Sendable {
+    var basetime: String
+    var valid: Date
+    var id: String { basetime }
+}
+
+enum SatelliteBand: String, CaseIterable, Identifiable, Sendable {
+    case infrared, visible, color
+    var id: String { rawValue }
+
+    /// Path segments verified 2026-12-09 for the same Japan zoom-6 tile.
+    var path: String {
+        switch self {
+        case .infrared: "B13/TBB"
+        case .visible: "B03/ALBD"
+        case .color: "REP/ETC"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .infrared: String(localized: "赤外")
+        case .visible: String(localized: "可視")
+        case .color: String(localized: "カラー")
+        }
+    }
+
+    var caption: String {
+        switch self {
+        case .infrared: String(localized: "赤外画像です。雨の強さではありません。拡大すると粗くなります。")
+        case .visible: String(localized: "可視画像です。夜は暗くなります。雨の強さではありません。")
+        case .color: String(localized: "カラー合成です。雨の強さではありません。拡大すると粗くなります。")
+        }
+    }
+
+    var source: String {
+        switch self {
+        case .infrared: "気象庁 ひまわり 赤外 B13"
+        case .visible: "気象庁 ひまわり 可視 B03"
+        case .color: "気象庁 ひまわり カラー REP"
+        }
+    }
+}
+
+enum HimawariTiles {
+    /// Japan-area tiles are published only at zoom 6. Infrared, visible, and color were JPEG on 2026-12-09.
+    static func tile(time: String, band: SatelliteBand, z: Int, x: Int, y: Int) -> URL? {
+        guard z == 6, time.count == 14, time.allSatisfy(\.isNumber), x >= 0, y >= 0 else { return nil }
+        return URL(string: "https://www.jma.go.jp/bosai/himawari/data/satimg/\(time)/jp/\(time)/\(band.path)/\(z)/\(x)/\(y).jpg")
+    }
+}
+
+enum HimawariParser {
+    /// Keeps Japan-area times on a 10-minute mark. The list is UTC.
+    static func frames(from data: Data, limit: Int = 6) -> [SatelliteFrame] {
+        guard let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+        let frames = rows.compactMap { row -> SatelliteFrame? in
+            guard let time = row["basetime"] as? String,
+                  time.count == 14,
+                  row["validtime"] as? String == time,
+                  let valid = JMATime.parseUTCKey(time),
+                  let minutes = Int(time.dropFirst(10).prefix(2)),
+                  minutes.isMultiple(of: 10),
+                  time.hasSuffix("00") else { return nil }
+            return SatelliteFrame(basetime: time, valid: valid)
+        }.sorted { $0.basetime < $1.basetime }
+        return Array(frames.suffix(max(limit, 1)))
+    }
+}
+
+/// Precipitation short-term forecast and snow depth. Roots and elements were read from the
+/// kaikotan and snow property tables on 2026-12-09, and the PNG tiles returned 200.
+enum ExtraMap: String, Sendable {
+    case shortRain
+    case snowDepth
+
+    var times: URL {
+        switch self {
+        case .shortRain: URL(string: "https://www.jma.go.jp/bosai/jmatile/data/rasrf/targetTimes.json")!
+        case .snowDepth: URL(string: "https://www.jma.go.jp/bosai/jmatile/data/snow/targetTimes.json")!
+        }
+    }
+
+    var root: URL {
+        switch self {
+        case .shortRain: URL(string: "https://www.jma.go.jp/bosai/jmatile/data/rasrf")!
+        case .snowDepth: URL(string: "https://www.jma.go.jp/bosai/jmatile/data/snow")!
+        }
+    }
+
+    var element: String {
+        switch self {
+        case .shortRain: "rasrf"
+        case .snowDepth: "snowd"
+        }
+    }
+
+    var maximumZoom: Int { 10 }
+
+    var title: String {
+        switch self {
+        case .shortRain: String(localized: "短時間")
+        case .snowDepth: String(localized: "積雪")
+        }
+    }
+
+    var caption: String {
+        switch self {
+        case .shortRain: String(localized: "降水短時間予報の1時間降水量です。雨雲ナウキャストとは別の予報です。")
+        case .snowDepth: String(localized: "積雪の深さです。色の数値はセンチメートルです。")
+        }
+    }
+
+    var source: String {
+        switch self {
+        case .shortRain: "気象庁 降水短時間予報"
+        case .snowDepth: "気象庁 積雪"
+        }
+    }
+
+    func tile(basetime: String, validtime: String, z: Int, x: Int, y: Int) -> URL? {
+        guard basetime.count == 14, validtime.count == 14,
+              basetime.allSatisfy(\.isNumber), validtime.allSatisfy(\.isNumber),
+              (4...maximumZoom).contains(z), x >= 0, y >= 0 else { return nil }
+        return URL(string: "\(root.absoluteString)/\(basetime)/none/\(validtime)/surf/\(element)/\(z)/\(x)/\(y).png")
+    }
+}
+
 enum RadarParser {
-    static func frames(from data: Data) -> [RadarFrame] {
+    static func frames(from data: Data, kind: NowcastKind = .rain) -> [RadarFrame] {
+        frames(from: data, element: kind.rawValue)
+    }
+
+    static func frames(from data: Data, element: String) -> [RadarFrame] {
         guard let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
         return rows.compactMap { row in
             guard let basetime = row["basetime"] as? String,
                   let validtime = row["validtime"] as? String,
                   let elements = row["elements"] as? [String],
-                  elements.contains("hrpns"),
+                  elements.contains(element),
                   let valid = JMATime.parseUTCKey(validtime) else { return nil }
             return RadarFrame(basetime: basetime, validtime: validtime, valid: valid)
         }
@@ -89,25 +256,101 @@ struct RadarRepository: Sendable {
             stale: observed.stale || predicted.stale
         )
     }
+
+    func satellite(policy: NetworkPolicy) async throws -> Remote<[SatelliteFrame]> {
+        let url = URL(string: "https://www.jma.go.jp/bosai/himawari/data/satimg/targetTimes_jp.json")!
+        let payload = try await http.get(url: url, ttl: TTL.radar, policy: policy)
+        let frames = HimawariParser.frames(from: payload.data)
+        guard !frames.isEmpty else { throw HTTPFailure.invalidResponse }
+        return Remote(value: frames, stale: payload.stale)
+    }
+
+    /// Thunder and tornado share `targetTimes_N3.json`. A row is kept only when it lists that element.
+    func activity(kind: NowcastKind, policy: NetworkPolicy) async throws -> Remote<RadarSequence> {
+        guard kind != .rain, let url = RadarTiles.times("targetTimes_N3.json") else {
+            throw HTTPFailure.invalidResponse
+        }
+        let payload = try await http.get(url: url, ttl: TTL.radar, policy: policy)
+        let frames = RadarParser.frames(from: payload.data, kind: kind)
+        guard !frames.isEmpty else { throw HTTPFailure.invalidResponse }
+        return Remote(value: RadarSequence(frames: frames, fetchedAt: payload.fetchedAt), stale: payload.stale)
+    }
+
+    func extra(_ map: ExtraMap, policy: NetworkPolicy) async throws -> Remote<RadarSequence> {
+        let payload = try await http.get(url: map.times, ttl: TTL.radar, policy: policy)
+        let frames = RadarParser.frames(from: payload.data, element: map.element)
+        guard !frames.isEmpty else { throw HTTPFailure.invalidResponse }
+        return Remote(value: RadarSequence(frames: frames, fetchedAt: payload.fetchedAt), stale: payload.stale)
+    }
+}
+
+final class HimawariOverlay: MKTileOverlay {
+    let frameID: String
+    private let time: String
+    private let band: SatelliteBand
+
+    init(frame: SatelliteFrame, band: SatelliteBand) {
+        frameID = "\(band.rawValue)-\(frame.id)"
+        time = frame.basetime
+        self.band = band
+        super.init(urlTemplate: nil)
+        canReplaceMapContent = false
+        minimumZ = 6
+        maximumZ = 6
+        tileSize = CGSize(width: 256, height: 256)
+    }
+
+    override func url(forTilePath path: MKTileOverlayPath) -> URL {
+        HimawariTiles.tile(time: time, band: band, z: path.z, x: path.x, y: path.y) ?? RadarTiles.root
+    }
+
+    override func loadTile(at path: MKTileOverlayPath, result: @escaping (Data?, Error?) -> Void) {
+        let url = url(forTilePath: path)
+        guard url != RadarTiles.root else {
+            result(nil, nil)
+            return
+        }
+        var request = URLRequest(url: url)
+        request.setValue("Atmorel/0.1 (iOS)", forHTTPHeaderField: "User-Agent")
+        RadarTiles.session.dataTask(with: request) { data, response, error in
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                result(nil, nil)
+                return
+            }
+            result(data, error)
+        }.resume()
+    }
 }
 
 final class RainRadarOverlay: MKTileOverlay {
     let frameID: String
 
-    init(frame: RadarFrame) {
-        frameID = frame.id
+    convenience init(frame: RadarFrame, kind: NowcastKind = .rain) {
+        self.init(frame: frame, root: RadarTiles.root, element: kind.rawValue, maximumZoom: kind.maximumZoom)
+    }
+
+    init(frame: RadarFrame, root: URL, element: String, maximumZoom: Int) {
+        frameID = "\(element)-\(frame.id)"
         self.frame = frame
+        self.root = root
+        self.element = element
         super.init(urlTemplate: nil)
         canReplaceMapContent = false
         minimumZ = 4
-        maximumZ = 10
+        maximumZ = maximumZoom
         tileSize = CGSize(width: 256, height: 256)
     }
 
     private let frame: RadarFrame
+    private let root: URL
+    private let element: String
 
     override func url(forTilePath path: MKTileOverlayPath) -> URL {
-        RadarTiles.tile(basetime: frame.basetime, validtime: frame.validtime, z: path.z, x: path.x, y: path.y)
+        guard frame.basetime.count == 14, frame.validtime.count == 14,
+              (minimumZ...maximumZ).contains(path.z), path.x >= 0, path.y >= 0 else {
+            return RadarTiles.root
+        }
+        return URL(string: "\(root.absoluteString)/\(frame.basetime)/none/\(frame.validtime)/surf/\(element)/\(path.z)/\(path.x)/\(path.y).png")
             ?? RadarTiles.root
     }
 
